@@ -366,7 +366,7 @@ def ma_call_arrays(ma_tags, *, read_length, is_reverse, molecular_layers=frozens
             if flip:
                 q_start = read_length - (q_start + length)
             off = base + k * n_qual
-            q = aq[off] if n_qual and off < len(aq) else None
+            q = aq[off] if n_qual and off + n_qual <= len(aq) else None
             rows.append((q_start, length, q))
     out = {}
     for name, rows in rows_by_name.items():
@@ -898,11 +898,6 @@ def read_has_footprint_calls(read) -> bool:
     return False
 
 
-def _bam_filename(bam):
-    name = getattr(bam, 'filename', None)
-    return name.decode() if isinstance(name, bytes) else name
-
-
 def compact_rows(bam, chrom, region_start, region_end, *, legacy_frame_value=None, group_frame=None,
                  hide_terminal_gaps=True, terminal_gap_threshold=TERMINAL_GAP_THRESHOLD,
                  short_terminal_footprint_bp=SHORT_TERMINAL_FOOTPRINT_BP, include_duplicates=False, include_chimeras=False,
@@ -933,8 +928,8 @@ def compact_rows(bam, chrom, region_start, region_end, *, legacy_frame_value=Non
             # signal and quality filters, as the browser's loader applies them to each record.
             if not record_gate.keeps(read):
                 continue
-            if record_gate.transforms:
-                record_gate.transform(read, _bam_filename(bam), skip_nuc_nq=True)
+            # Quality gates: FiberBrowser tiles a read from its unfiltered calls and then drops the footprints
+            # below its nq gate (nq_gate below); its other gates act on layers, which peaks does not read.
         if row_rule == 'records':
             tiles = _record_tiles(read, read.reference_start, read.reference_end, **opts)
             if tiles:

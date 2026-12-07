@@ -104,13 +104,13 @@ _BY_ID: Dict[int, tuple] = {}
 def _policy_gate(filters: Mapping):
     """``record_gate(filters)``, cached per filters object (``passes`` runs once per record)."""
     hit = _BY_ID.get(id(filters))
-    if hit is not None and hit[0] is filters and hit[3] == len(filters) and (not hit[4] or hit[1] == _snapshot(filters)):
+    if hit is not None and hit[0] is filters and hit[3] == tuple(filters) and (not hit[4] or hit[1] == _snapshot(filters)):
         return hit[2]
     has_new = any(k in filters for k in _NEW_KEYS)
     gate = record_gate(filters) if has_new else None
     if len(_BY_ID) > 64:
         _BY_ID.clear()
-    _BY_ID[id(filters)] = (filters, _snapshot(filters) if has_new else None, gate, len(filters), has_new)
+    _BY_ID[id(filters)] = (filters, _snapshot(filters) if has_new else None, gate, tuple(filters), has_new)
     return gate
 
 

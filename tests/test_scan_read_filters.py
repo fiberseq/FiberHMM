@@ -165,8 +165,9 @@ def test_canonical_forms():
                                                      {'layer': 'fire', 'quality_name': 'aq', 'min_value': 0},
                                                      {'layer': 'fire', 'quality_name': 'aq', 'min_value': 230}]}})
     assert p['filters']['signal'] == {'hideBackground': True, 'requireStructure': True}
-    assert p['filters']['quality'] == [{'layer': 'fire', 'min_value': 230, 'quality_name': 'aq'},
-                                       {'layer': 'tf', 'min_value': 70, 'quality_name': 'tq'}]
+    # the order stands (FiberBrowser's footprint nq gate is the first one); inactive gates leave
+    assert p['filters']['quality'] == [{'layer': 'tf', 'min_value': 70, 'quality_name': 'tq'},
+                                       {'layer': 'fire', 'min_value': 230, 'quality_name': 'aq'}]
 
 
 # ------------------------------------------------------------------ the golden table
@@ -528,14 +529,17 @@ QUALITY_GATES = {
     'star_tq': [{'layer': '*', 'quality_name': 'tq', 'min_value': 100}],
     'fire230': [{'layer': 'fire', 'quality_name': 'aq', 'min_value': 230}],
     'tf_missing': [{'layer': 'tf', 'quality_name': 'zz', 'min_value': 5}],
+    'nuc_lq': [{'layer': 'nuc', 'quality_name': 'lq', 'min_value': 100}],
 }
 # Declared differences, per FiberBrowser layer (its footprints always agree):
 # - a nuc.Q group (one byte, which FiberBrowser's layer parser names q0) under an nq gate: FiberBrowser's nuc
 #   *layer* fails closed (empty) while its footprints keep the calls reaching nq; FiberHMM keeps those calls;
 # - an MSP-only record under an MSP/FIRE gate: its footprints are the stretches between MSPs, so FiberHMM does not
 #   gate the MSPs (FiberBrowser hides them in its msp layer only).
+# - gates on the nuc layer other than nq: FiberBrowser filters the nucleosome layer's display but not the read's
+#   footprints, which are what every module reads, so FiberHMM leaves the nucleosome calls whole.
 QUALITY_DECLARED = {('nq150', 'nucQ', 'nuc'), ('nq150', 'fire', 'nuc'), ('nq150', 'shortaq', 'nuc'),
-                    ('fire230', 'msponly', 'msp')}
+                    ('fire230', 'msponly', 'msp')} | {('nuc_lq', n, 'nuc') for n, *_r in QUALITY_RECORDS}
 
 
 @pytest.mark.parametrize('gates', sorted(QUALITY_GATES))
@@ -711,3 +715,33 @@ def test_live_browser_peak_tiles_under_quality_gates(tmp_path, gates):
         if name in declared:
             continue
         assert got.get(name) == want.get(name), name
+
+
+# ------------------------------------------------------------------ audit round 2
+def test_scalar_edge_tags_and_missing_fire_bytes(tmp_path):
+    _p, r = _one(tmp_path, {'ns': [100, 300], 'nl': [147, 147], 'nq': [20, 200], 'rq': 'x'})
+    _gated(r, [{'layer': 'nuc', 'quality_name': 'nq', 'min_value': 100}])
+    assert list(r.get_tag('ns')) == [300]
+    # a fire.Q group without its byte reads 0 (FiberBrowser's layer parser), so its MSP scores 0
+    rec = ('f', 0, '1000M', {'MA': '1000;nuc.:101-147;msp.:301-100;fire.Q:301-100'})
+    path = write_golden_bam(tmp_path / 'f.bam', [rec])
+    r = _records(path)['f']
+    record_gate({'quality': [{'layer': 'fire', 'quality_name': 'aq', 'min_value': 230}]}, [path]).transform(r, path)
+    assert r.get_tag('MA') == '1000;nuc.:101-147;msp.:;fire.Q:'
+
+
+def test_footprint_nq_gate_needs_every_merged_call_scored(tmp_path):
+    """FiberBrowser leaves footprint qualities unset unless every nuc call (merged strand sections) has its bytes."""
+    _p, r = _one(tmp_path, {'MA': '1000;nuc+Q:101-147;nuc-Q:301-147', 'AQ': [20]})
+    _gated(r, [{'layer': 'nuc', 'quality_name': 'nq', 'min_value': 100}])
+    assert r.get_tag('MA') == '1000;nuc+Q:101-147;nuc-Q:301-147'
+    _p, r = _one(tmp_path, {'MA': '1000;nuc+Q:101-147;nuc-Q:301-147', 'AQ': [20, 200]}, name='b')
+    _gated(r, [{'layer': 'nuc', 'quality_name': 'nq', 'min_value': 100}])
+    assert r.get_tag('MA') == '1000;nuc+Q:;nuc-Q:301-147'
+
+
+def test_only_the_first_nq_gate_gates_footprints(tmp_path):
+    _p, r = _one(tmp_path, {'MA': _ma(1000, nuc_Q=[(100, 147)]), 'AQ': [100]})
+    _gated(r, [{'layer': 'nuc', 'quality_name': 'nq', 'min_value': 50},
+               {'layer': '*', 'quality_name': 'nq', 'min_value': 200}])
+    assert r.get_tag('MA') == _ma(1000, nuc_Q=[(100, 147)])

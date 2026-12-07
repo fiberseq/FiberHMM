@@ -71,7 +71,6 @@ def normalize_filters(filters: Mapping) -> dict:
         if value > 0:
             value = int(value) if float(value).is_integer() else float(value)
             gates.append({'layer': layer, 'quality_name': name, 'min_value': value})
-    gates.sort(key=lambda g: (g['layer'], g['quality_name'], float(g['min_value'])))
     out['quality'] = [dict(t) for t in dict.fromkeys(tuple(sorted(g.items())) for g in gates)]
     return out
 
@@ -193,7 +192,7 @@ def ma_call_arrays(ma_tags, *, read_length: int, is_reverse: bool) -> Dict[str, 
         return {}
     frame = ma_tags[3]
     try:
-        aq = list(ma_tags[1]) if ma_tags[1] is not None else []
+        aq = _byte_list(ma_tags[1])
     except TypeError:
         aq = []
     cursor = 0
@@ -670,12 +669,21 @@ def _rewrite_ma(read, tags, gates, fire_file: bool, legacy, protect_msp: bool = 
             else:
                 s.quals.append(None)
     # FIRE scores on msp intervals (fire files): the msp's own aq byte, else the matching fire element's.
+    frame = ma_group_frame_of_read(read) if ma_tag == 'MA' else 'all'
+    rl = read.query_length or 0
+
+    def seq_span(sec, a, b):
+        lo, hi = a - 1, a - 1 + b
+        if rl and read.is_reverse and (frame == 'all' or frame.is_molecular(sec.name, sec.strand)):
+            lo, hi = rl - hi, rl - lo
+        return lo, hi
     fire_scores = {}
     for s in sections:
         if s is not None and s.name == 'fire':
             for (_t, ok, a, b), q in zip(s.valid, s.quals):
                 if ok:
-                    fire_scores[(a - 1, a - 1 + b)] = int(q[0]) if q else 255
+                    # An unqualified fire group's elements count as 255; a declared byte that is missing reads 0.
+                    fire_scores[seq_span(s, a, b)] = int(q[0]) if q else (0 if s.spec else 255)
     legacy_scores = {}
     if fire_file and not fire_scores and ma_tag == 'MA' and not read.has_tag('Ma') and read.has_tag('aq'):
         from fiberhmm.scan.peaks_reads import read_legacy_is_molecular
@@ -683,13 +691,13 @@ def _rewrite_ma(read, tags, gates, fire_file: bool, legacy, protect_msp: bool = 
         if starts is not None:
             rl = read.query_length or 0
             flip = read_legacy_is_molecular(read, legacy) and read.is_reverse and rl > 0
-            for s0, l0, q0 in zip(starts, lengths, _byte_list(read.get_tag('aq'))):
+            scores = _byte_list(read.get_tag('aq'))
+            for i, (s0, l0) in enumerate(zip(starts, lengths)):
                 s0, l0 = int(s0), int(l0)
+                q0 = scores[i] if i < len(scores) else 128      # an MSP without its aq: 128, no score
                 if flip:
                     s0 = rl - (s0 + l0)
                 legacy_scores[(s0, s0 + l0)] = int(q0)
-    frame = ma_group_frame_of_read(read) if ma_tag == 'MA' else 'all'
-
     def match(scores, a, b):
         hit = scores.get((a, b))
         if hit is not None:
@@ -701,6 +709,12 @@ def _rewrite_ma(read, tags, gates, fire_file: bool, legacy, protect_msp: bool = 
                 if hit is not None:
                     return hit
         return None
+    nq_first = next((g for g in gates if _layer_matches(g['layer'], 'nuc') and g['quality_name'] == 'nq'), None)
+    nq_floor = None if (nq_first is None or skip_nuc_nq) else nq_first['min_value']
+    nuc_spec = next((s.spec for s in sections if s is not None and s.name == 'nuc'), None)
+    nuc_rows = [q for s in sections if s is not None and s.name == 'nuc' and s.spec == nuc_spec for q in s.quals]
+    nuc_complete = bool(nuc_spec) and bool(nuc_rows) and all(q is not None and len(q) == len(nuc_spec)
+                                                             for q in nuc_rows)
     changed = False
     out_aq, masks = [], []
     new_pieces = [pieces[0]]
@@ -718,20 +732,12 @@ def _rewrite_ma(read, tags, gates, fire_file: bool, legacy, protect_msp: bool = 
                     # The FIRE score of each MSP (FiberBrowser apply_msp_quality_source): the matching fire element
                     # (fibertools 0.13), else the legacy as/al aq (fibertools <= 0.12 on FiberHMM's MA), else 0.
                     scores = fire_scores or legacy_scores
-                    rl = read.query_length or 0
-                    flip = False
-                    if scores is legacy_scores and scores:
-                        molecular = frame == 'all' or frame.is_molecular('msp', s.strand)
-                        flip = bool(molecular and read.is_reverse and rl)
                     derived = []
                     for _t, ok, a, b in s.valid:
                         if not ok:
                             derived.append([0])
                             continue
-                        lo, hi = a - 1, a - 1 + b
-                        if flip:
-                            lo, hi = rl - hi, rl - lo
-                        derived.append([match(scores, lo, hi) or 0])
+                        derived.append([match(scores, *seq_span(s, a, b)) or 0])
                     quals, names = derived, ['aq']
             elif 'aq' in names:
                 names = [NON_FIRE_MSP_QUALITY if n == 'aq' else n for n in names]
@@ -757,17 +763,13 @@ def _rewrite_ma(read, tags, gates, fire_file: bool, legacy, protect_msp: bool = 
         if protect_msp and s.name in ('msp', 'fire'):
             keep = [True] * len(quals)
         elif s.name == 'nuc':
-            # The read track's footprints: an nq gate keeps the nucleosome calls whose first byte (nq) reaches it.
-            nq_gates = [g for g in gates if _layer_matches(g['layer'], 'nuc') and g['quality_name'] == 'nq']
-            other = [g for g in gates if g not in nq_gates]
-            if skip_nuc_nq:
-                nq_gates = []
-            keep = _generic_keep(s.name, names, quals, other, fire_scored) if other else [True] * len(quals)
-            # Calls without a full set of quality bytes leave the read track's footprint qualities unset, and then
-            # FiberBrowser applies no nq gate to the read's footprints.
-            if nq_gates and s.spec and quals and all(len(q) == len(s.spec) for q in quals):
+            # The read's footprints, which every module reads: FiberBrowser gates them only by the first nq gate
+            # (its other nuc gates act on the nucleosome layer's display, not on the footprints), and only when
+            # every call of the merged nuc group has its quality bytes.
+            keep = [True] * len(quals)
+            if nq_floor is not None and s.spec == nuc_spec and nuc_complete:
                 for i, q in enumerate(quals):
-                    if any(q[0] < g['min_value'] for g in nq_gates):
+                    if q[0] < nq_floor:
                         keep[i] = False
         else:
             keep = _generic_keep(s.name, names, quals, gates, fire_scored)
@@ -829,7 +831,7 @@ def _filter_legacy_pair(read, start_tag, length_tag, score_tag, extra_tags, keep
         return (array.array(code, vals), None)
     updates = {t: subset(t) for t in (start_tag, length_tag, score_tag)}
     for t in extra_tags:
-        if read.has_tag(t) and len(read.get_tag(t)) == len(keep):
+        if read.has_tag(t) and len(_byte_list(read.get_tag(t))) == len(keep):
             updates[t] = subset(t)
     replace_read_tags(read, updates)
 
@@ -905,15 +907,21 @@ class RecordGate:
                                      'them separately')
                 ctx['fire'] = verdicts.pop() if verdicts else header_has_ft_fire(header)
             return ctx['fire']
-        if path not in self._fire:
-            self._fire[path] = file_fire_status(path)
-        return self._fire[path]
+        import os
+        try:
+            st = os.stat(path)
+            key = (os.path.realpath(path), st.st_size, st.st_mtime_ns)
+        except OSError:
+            key = (path,)
+        if key not in self._fire:
+            self._fire[key] = file_fire_status(path)
+        return self._fire[key]
 
     def nq_gate(self) -> int:
         """The footprint nq floor of the nuc/nq gates (0: none): FiberBrowser hides such footprints from a read's
         tiling, leaving their span unmeasured (``fiberhmm.scan.peaks_reads.compact_rows`` applies it there)."""
-        values = [g['min_value'] for g in self.quality if _layer_matches(g['layer'], 'nuc') and g['quality_name'] == 'nq']
-        return max(values) if values else 0
+        first = next((g for g in self.quality if _layer_matches(g['layer'], 'nuc') and g['quality_name'] == 'nq'), None)
+        return first['min_value'] if first else 0
 
     def transform(self, read, path=None, skip_nuc_nq: bool = False) -> None:
         """Apply the quality gates to ``read`` in place (MA/Ma groups, and the legacy tags readers fall back to).
@@ -949,10 +957,9 @@ class RecordGate:
                 drop.update({t: None for t in ('as', 'al', 'aq') if read.has_tag(t)})
             if drop:
                 replace_read_tags(read, drop)
-        nq_gates = [g for g in self.quality if _layer_matches(g['layer'], 'nuc') and g['quality_name'] == 'nq']
-        if nq_gates and not has_ma_nuc and not skip_nuc_nq:
-            _filter_legacy_pair(read, 'ns', 'nl', 'nq', ('lq', 'rq'),
-                                lambda q: all(q >= g['min_value'] for g in nq_gates))
+        floor = self.nq_gate()
+        if floor and not has_ma_nuc and not skip_nuc_nq:
+            _filter_legacy_pair(read, 'ns', 'nl', 'nq', ('lq', 'rq'), lambda q: q >= floor)
         fire_gates = [g for g in self.quality if _layer_matches(g['layer'], 'fire') and g['quality_name'] == 'aq']
         if fire_gates and fire_file and not has_ma_msp and not protect_msp:
             # Legacy MSPs of a FIRE file: scored by their aq (fibertools <= 0.12), an MSP without one scores 0
@@ -963,8 +970,17 @@ class RecordGate:
                     from fiberhmm.io.ma_tags import replace_read_tags
                     replace_read_tags(read, {'as': (array.array('I', []), None), 'al': (array.array('I', []), None)})
             else:
-                _filter_legacy_pair(read, 'as', 'al', 'aq', (),
-                                    lambda q: all(q >= g['min_value'] for g in fire_gates))
+                starts, lengths = _array_pair(read, 'as', 'al')
+                if starts is not None:
+                    scores = _byte_list(read.get_tag('aq'))
+                    scores = [scores[i] if i < len(scores) else 128 for i in range(len(starts))]
+                    keep = [all(q >= g['min_value'] for g in fire_gates) for q in scores]
+                    if not all(keep):
+                        from fiberhmm.io.ma_tags import replace_read_tags
+                        updates = {'as': (array.array('I', [int(v) for v, k in zip(starts, keep) if k]), None),
+                                   'al': (array.array('I', [int(v) for v, k in zip(lengths, keep) if k]), None),
+                                   'aq': (array.array('B', [q for q, k in zip(scores, keep) if k]), None)}
+                        replace_read_tags(read, updates)
 
     def admit(self, read, path=None) -> bool:
         """``keeps`` then ``transform``: for readers that do not compute a record's identity."""
