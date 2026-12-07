@@ -71,7 +71,16 @@ def record_gate(filters: Mapping, paths: Sequence[str] = ()):
     if not sub:
         return None
     import json
-    key = json.dumps([sub, [str(p) for p in paths]], sort_keys=True, default=str)
+    import os
+
+    def signature(p):
+        try:
+            st = os.stat(p)
+            return [str(p), st.st_size, st.st_mtime_ns]
+        except OSError:
+            return [str(p)]
+    # The files' signatures: a gate caches per-file FIRE verdicts and header lookups, which a replaced file voids.
+    key = json.dumps([sub, [signature(p) for p in paths]], sort_keys=True, default=str)
     if key not in _GATES:
         if len(_GATES) > 16:
             _GATES.clear()

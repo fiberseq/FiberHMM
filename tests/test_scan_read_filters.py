@@ -745,3 +745,28 @@ def test_only_the_first_nq_gate_gates_footprints(tmp_path):
     _gated(r, [{'layer': 'nuc', 'quality_name': 'nq', 'min_value': 50},
                {'layer': '*', 'quality_name': 'nq', 'min_value': 200}])
     assert r.get_tag('MA') == _ma(1000, nuc_Q=[(100, 147)])
+
+
+# ------------------------------------------------------------------ audit round 3
+def test_min_fp_quality_drops_low_footprints_from_module_records(tmp_path):
+    _p, r = _one(tmp_path, {'MA': _ma(1000, nuc_Q=[(100, 147), (300, 147), (500, 147)]), 'AQ': [20, 200, 200]})
+    gate = record_gate({'min_fp_quality': 100, 'min_footprints': 2})
+    assert gate.keeps(r) and gate.transforms
+    gate.transform(r)
+    assert r.get_tag('MA') == _ma(1000, nuc_Q=[(300, 147), (500, 147)])
+
+
+def test_legacy_msp_layer_rules_outside_fire_files(tmp_path):
+    path, r = _one(tmp_path, {'ns': [0], 'nl': [100], 'as': [100, 300], 'al': [50, 50], 'aq': [20, 200]})
+    gate = record_gate({'quality': [{'layer': 'msp', 'quality_name': 'hq', 'min_value': 100}]}, [path])
+    gate.transform(r, path)
+    assert list(r.get_tag('as')) == [300] and list(r.get_tag('aq')) == [200]
+
+
+def test_fire_scores_match_on_the_reference_and_only_whole_legacy_streams(tmp_path):
+    # a 10 bp deletion inside the MSP: its fire element ends 11 bp later on the reference, so it does not match
+    rec = ('d', 0, '400M10D600M', {'MA': '1000;nuc.Q:1-147;msp.:301-100;fire.Q:301-101', 'AQ': [200, 240]})
+    path = write_golden_bam(tmp_path / 'd.bam', [rec])
+    r = _records(path)['d']
+    record_gate({'quality': [{'layer': 'fire', 'quality_name': 'aq', 'min_value': 230}]}, [path]).transform(r, path)
+    assert r.get_tag('MA').startswith('1000;nuc.Q:1-147;msp.:;')
