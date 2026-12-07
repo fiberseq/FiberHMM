@@ -154,8 +154,10 @@ class FpModule(ScanModuleBase):
         values.setdefault('compute', {})['cores'] = max(1, int(inputs.cores))
         values['compute']['require_native_cache'] = False
         datasets = [dict(dataset_id=d.dataset_id, paths=list(d.paths), chemistry=d.chemistry) for d in inputs.datasets]
+        from ..reads import record_gate
+        gate = record_gate(inputs.read_policy['filters'], [p for d in inputs.datasets for p in d.paths])
         payload = load_bam_payload(datasets, dict(chrom=unit.chrom, start=unit.start, end=unit.end),
-                                   parse_options(values), progress)
+                                   parse_options(values), progress, record_gate=gate)
         if not any(s['units'] for s in payload['strata']):
             return UnitResult(extra=dict(note='no evidence units in the unit'))
         result = run_analysis(payload, values, work, progress=progress)

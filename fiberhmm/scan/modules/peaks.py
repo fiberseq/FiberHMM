@@ -140,6 +140,8 @@ class PeaksModule(ScanModuleBase):
             return UnitResult(tracks=None, extra=dict(skipped='circular contig'))
         tracks: Dict[str, Any] = {}
         n_reads = 0
+        from ..reads import record_gate
+        gate = record_gate(inputs.read_policy['filters'], [p for d in inputs.datasets for p in d.paths])
         for ds in inputs.datasets:
             num = np.zeros(hi - lo, dtype=np.int32)
             den = np.zeros(hi - lo, dtype=np.int32)
@@ -152,7 +154,8 @@ class PeaksModule(ScanModuleBase):
                                         short_terminal_footprint_bp=settings['short_terminal_footprint_bp'],
                                         include_duplicates=settings['include_duplicates'],
                                         include_chimeras=settings['include_chimeras'],
-                                        row_rule=(calibration or {}).get('row_rule', 'view'))
+                                        row_rule=(calibration or {}).get('row_rule', 'view'),
+                                        record_gate=gate)
                     n_reads += len(rows)
                     a, b = compute_scan_counts(rows, settings['signal_source'], hi - lo)
                     num += a

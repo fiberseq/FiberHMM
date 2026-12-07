@@ -57,7 +57,7 @@ def evidence_pad(options):
 
 def _load_dataset_evidence(state, dsid, chemistry, *, chrom, evidence_start, evidence_end,
                            runtime, minimum_mapq, legacy_annotation_frame=None, read_names=None, decode_cache=None, alignment_cache=None,
-                           pad=None, **unused):
+                           pad=None, record_gate=None, **unused):
     ds=state.get_dataset(dsid)
     preset,model,context,mode,hit,miss=_chemistry_runtime(runtime,chemistry)
     reads=[]; files=[]
@@ -75,6 +75,7 @@ def _load_dataset_evidence(state, dsid, chemistry, *, chrom, evidence_start, evi
             min_mapq=minimum_mapq,tf_layer='tf',nuc_layer='nuc',max_reads=0,input_index=i,ma_annotation_frame='auto',
             load_diagnostics=diagnostics,**({'alignment_cache':alignment_cache.setdefault(i,{})} if alignment_cache is not None else {}),
             **({'evidence_pad':pad} if pad is not None else {}),
+            **({'record_gate':record_gate} if record_gate is not None else {}),
             **({'required_read_names':pending,'sampling_counts':diagnostics['decoded_channels']} if read_names is not None else {}),**({'legacy_annotation_frame':legacy_annotation_frame} if legacy_annotation_frame is not None else {}))
         if cached:
             diagnostics = dict(cached['diagnostics'], **diagnostics)
@@ -130,7 +131,7 @@ def check_dataset_chemistries(datasets):
 
 
 def load_bam_payload(datasets, region, options=None, progress=None, *, loader_sampling=None, read_names=None,
-                     unit_hook=None, dataset_ordinals=None):
+                     unit_hook=None, dataset_ordinals=None, record_gate=None):
     """datasets: [{dataset_id, paths, chemistry?}]; metadata conflicts are errors.
 
     loader_sampling is an internal phase-policy override (cap, seed, mode,
@@ -138,7 +139,9 @@ def load_bam_payload(datasets, region, options=None, progress=None, *, loader_sa
     unit_hook(unit) -> unit: applied to every evidence unit as soon as native replay no longer needs its full
     fields (fiberhmm-nfr drops the lattice fields it never reads, which bounds memory). dataset_ordinals
     {dataset_id: ordinal}: the ordinal a dataset's unit_ids name, for loading the datasets of one run separately
-    (default: its position in ``datasets``).
+    (default: its position in ``datasets``). record_gate: fiberhmm-scan's read-policy filters
+    (``fiberhmm.scan.read_filters.RecordGate``): records it does not keep are not loaded, and its quality gates
+    apply to the records that are (after their identity is taken).
     """
     from .parameters import parse_options
     options=options or parse_options({'cr':{'engine':STAGED_MODE}})
@@ -158,11 +161,13 @@ def load_bam_payload(datasets, region, options=None, progress=None, *, loader_sa
     if read_names is not None:
         # Caller-chosen names {dataset: names} (pooled_sampling): decode only those, no per-window sampling.
         result=_load_payload_once(state,dict(region,dataset_ids=list(rows),_read_names={k:set(read_names.get(k,()))
-                                  for k in rows}),options,progress or (lambda *a:None))
+                                  for k in rows},**({'_record_gate':record_gate} if record_gate is not None else {})),
+                                  options,progress or (lambda *a:None))
     else:
         request=dict(region,dataset_ids=list(rows))
         if unit_hook is not None:request['_unit_hook']=unit_hook
         if dataset_ordinals is not None:request['_dataset_ordinals']=dict(dataset_ordinals)
+        if record_gate is not None:request['_record_gate']=record_gate
         result=_load_payload(state,request,options,progress or (lambda *a:None),
                              loader_sampling=loader_sampling)
     result['input_files']=[dict(dataset_id=k,path=str(Path(p).resolve()),size=Path(p).stat().st_size,
@@ -459,7 +464,7 @@ def _load_payload_once(state,request,options,progress):
                 alignment_cache=(request.get('_alignment_cache',{}).get(dsid) if options['input'].correct_native
                                  or use_m5c else None),
                 allow_population=True,require_nucleosomes=False,tf_layer='tf',minimum_mapq=options['input'].minimum_mapq,
-                pad=evidence_pad(options),
+                pad=evidence_pad(options),record_gate=request.get('_record_gate'),
                 **({'legacy_annotation_frame':options['input'].legacy_hia5_annotation_frame} if chemistry.startswith('hia5') and options['cr'].engine in (HARMONIZATION_MODE,*STAGED_LIKE) else {}))
             if any(read.pair_partner for read in reads):
                 raise ValueError('Paired source reads are not independent molecules. Run fiberhmm-pair (pair -> merge -> recall) before population consensus; if pairs failed to merge, --pairs-only excludes those unresolved pairs.')
@@ -534,6 +539,9 @@ def _load_payload_once(state,request,options,progress):
                             if replay_names is not None and alignment.query_name not in replay_names:continue
                             key=cached_keys[id(alignment)] if cached_keys is not None else hashlib.sha256(alignment.to_string().encode()).hexdigest()
                             if key not in lookup or key in found:continue
+                            if request.get('_record_gate') is not None and cached_keys is None:
+                                # the scan read policy's quality gates, as the evidence load applied them
+                                request['_record_gate'].transform(alignment,path)
                             if len(found)%32==0:
                                 report(progress,'native',f'{ds.label}: replaying the native caller {len(found)}/{len(lookup)} alignments',
                                     dataset_id=dsid,completed=len(found),total=len(lookup),unit='alignments')

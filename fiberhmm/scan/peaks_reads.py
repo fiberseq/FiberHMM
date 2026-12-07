@@ -893,10 +893,15 @@ def read_has_footprint_calls(read) -> bool:
     return False
 
 
+def _bam_filename(bam):
+    name = getattr(bam, 'filename', None)
+    return name.decode() if isinstance(name, bytes) else name
+
+
 def compact_rows(bam, chrom, region_start, region_end, *, legacy_frame_value=None, group_frame=None,
                  hide_terminal_gaps=True, terminal_gap_threshold=TERMINAL_GAP_THRESHOLD,
                  short_terminal_footprint_bp=SHORT_TERMINAL_FOOTPRINT_BP, include_duplicates=False, include_chimeras=False,
-                 min_fp_quality=0, molecular_layers=frozenset(), row_rule='view'):
+                 min_fp_quality=0, molecular_layers=frozenset(), row_rule='view', record_gate=None):
     """Rows ``{'id', 'intervals': [[s, e, size], ...]}`` (region-relative) for the records overlapping the
     region, as FiberBrowser's loader builds them for its accessibility and TF-density peak scans (no layers).
 
@@ -917,6 +922,13 @@ def compact_rows(bam, chrom, region_start, region_end, *, legacy_frame_value=Non
             # FiberBrowser's uncalled-read rule: a record the caller skipped is not measured, so it is in neither
             # the numerator nor the denominator (its neutral placeholder tile would count as accessible).
             continue
+        if record_gate is not None:
+            # The scan read policy's 3.3.1 filters (fiberhmm.scan.read_filters): the read track's Min footprints,
+            # signal and quality filters, as the browser's loader applies them to each record.
+            if not record_gate.keeps(read):
+                continue
+            if record_gate.transforms:
+                record_gate.transform(read, _bam_filename(bam))
         if row_rule == 'records':
             tiles = _record_tiles(read, read.reference_start, read.reference_end, **opts)
             if tiles:

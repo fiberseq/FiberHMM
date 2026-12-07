@@ -168,6 +168,7 @@ class NfrModule(ScanModuleBase):
     def run_unit(self, unit, inputs, settings, calibration, upstream, work, progress):
         from fiberhmm.inference.accessibility.workflow import NFROptions, classes_from_rows, run_accessibility
         from fiberhmm.inference.consensus.bam import load_bam_payload
+        from ..reads import record_gate
         from fiberhmm.inference.consensus.parameters import parse_options
         opt = NFROptions.from_params(settings['nfr'])
         values = copy.deepcopy(settings['loader'])
@@ -178,7 +179,9 @@ class NfrModule(ScanModuleBase):
                         seed=opt.sample_seed, mode='nfr', windows=None, nfr_options=opt)
         datasets = [dict(dataset_id=d.dataset_id, paths=list(d.paths), chemistry=d.chemistry) for d in inputs.datasets]
         payload = load_bam_payload(datasets, dict(chrom=unit.chrom, start=unit.start, end=unit.end), options,
-                                   progress, loader_sampling=sampling)
+                                   progress, loader_sampling=sampling,
+                                   record_gate=record_gate(inputs.read_policy['filters'],
+                                                           [p for d in inputs.datasets for p in d.paths]))
         if not any(s['units'] for s in payload['strata']):
             return UnitResult(extra=dict(note='no evidence units in the unit'))
         classes = None

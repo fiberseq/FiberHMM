@@ -14,13 +14,17 @@ from .types import Dataset, RecordRef, ScanUnit
 
 DEFAULT_READ_POLICY = {
     'filters': {'min_mapq': 0, 'secondary': 'exclude', 'supplementary': 'include', 'duplicates': 'exclude', 'chimeras': 'exclude',
-                'unmapped': 'exclude', 'strand': 'both'},
+                'unmapped': 'exclude', 'strand': 'both',
+                # FiberHMM 3.3.1: FiberBrowser's read-track filters (fiberhmm.scan.read_filters). At their defaults
+                # they leave the resolved policy, so a default policy (and its scan key) is 3.3.0's.
+                'min_footprints': 0, 'uncalled': 'include', 'min_fp_quality': 0, 'signal': {}, 'quality': []},
     'caps': {'max_discovery_molecules': 0, 'max_quantification_molecules': 0, 'sample_seed': 1},
     'callable_min_molecules': 5,
 }
 
 _FILTER_CHOICES = {'secondary': ('exclude', 'include'), 'supplementary': ('include', 'exclude'),
-                   'duplicates': ('exclude', 'include'), 'chimeras': ('exclude', 'include'), 'unmapped': ('exclude',), 'strand': ('both',)}
+                   'duplicates': ('exclude', 'include'), 'chimeras': ('exclude', 'include'), 'unmapped': ('exclude',), 'strand': ('both',),
+                   'uncalled': ('include', 'exclude')}
 
 
 def resolve_read_policy(user: Optional[Mapping] = None) -> dict:
@@ -46,7 +50,33 @@ def resolve_read_policy(user: Optional[Mapping] = None) -> dict:
     for k in out['caps']:
         if int(out['caps'][k]) < 0:
             raise ValueError(f'read_policy.caps.{k} must be >= 0')
+    from .read_filters import FILTER_DEFAULTS, normalize_filters
+    canonical = normalize_filters(out['filters'])
+    for key in FILTER_DEFAULTS:
+        if canonical[key] == FILTER_DEFAULTS[key]:
+            out['filters'].pop(key, None)       # absent means default: the 3.3.0 policy, scan key and manifest
+        else:
+            out['filters'][key] = canonical[key]
     return out
+
+
+_GATES: Dict[str, object] = {}
+
+
+def record_gate(filters: Mapping, paths: Sequence[str] = ()):
+    """The 3.3.1 filters of ``filters`` as a :class:`fiberhmm.scan.read_filters.RecordGate`, or None at their
+    defaults. Cached per filters and paths (a gate caches per-file FIRE verdicts and header contexts)."""
+    from .read_filters import FILTER_DEFAULTS, make_gate
+    sub = {k: filters[k] for k in FILTER_DEFAULTS if k in filters}
+    if not sub:
+        return None
+    import json
+    key = json.dumps([sub, [str(p) for p in paths]], sort_keys=True, default=str)
+    if key not in _GATES:
+        if len(_GATES) > 16:
+            _GATES.clear()
+        _GATES[key] = make_gate(sub, paths)
+    return _GATES[key]
 
 
 def passes(read, filters: Mapping) -> bool:
@@ -61,7 +91,32 @@ def passes(read, filters: Mapping) -> bool:
         return False
     if read.is_duplicate and filters.get('duplicates', 'exclude') == 'exclude':
         return False
-    return read.mapping_quality >= int(filters.get('min_mapq', 0))
+    if read.mapping_quality < int(filters.get('min_mapq', 0)):
+        return False
+    gate = _policy_gate(filters)
+    return gate is None or gate.keeps(read)
+
+
+_NEW_KEYS = ('min_footprints', 'uncalled', 'min_fp_quality', 'signal', 'quality')
+_BY_ID: Dict[int, tuple] = {}
+
+
+def _policy_gate(filters: Mapping):
+    """``record_gate(filters)``, cached per filters object (``passes`` runs once per record)."""
+    if not any(k in filters for k in _NEW_KEYS):
+        return None
+    hit = _BY_ID.get(id(filters))
+    if hit is not None and hit[0] is filters and hit[1] == _snapshot(filters):
+        return hit[2]
+    gate = record_gate(filters)
+    if len(_BY_ID) > 64:
+        _BY_ID.clear()
+    _BY_ID[id(filters)] = (filters, _snapshot(filters), gate)
+    return gate
+
+
+def _snapshot(filters):
+    return tuple(repr(filters.get(k)) for k in _NEW_KEYS)
 
 
 def has_annotations(read) -> bool:
@@ -85,13 +140,26 @@ def iter_records(bam, chrom: str, start: int, end: int, filters: Mapping
     occurrence equals the file-wide occurrence. The SHA-256 is computed lazily
     only for records that pass."""
     seen: Dict[str, int] = {}
+    gate = _policy_gate(filters)
+    transform = gate is not None and gate.transforms
+    path = _bam_path(bam) if transform else None
     for read in bam.fetch(chrom, max(0, start), end):
         if not passes(read, filters):
             continue
         sha = record_sha256(read)
         occ = seen.get(sha, 0)
         seen[sha] = occ + 1
+        if transform:
+            # Quality gates drop intervals the read track hides; identity is the source record's (computed above).
+            gate.transform(read, path)
         yield read, sha, occ
+
+
+def _bam_path(bam):
+    name = getattr(bam, 'filename', None)
+    if isinstance(name, bytes):
+        name = name.decode()
+    return str(name) if name else None
 
 
 def record_ref(read, dataset: Dataset, input_index: int, sha: str, occ: int, chrom: str,

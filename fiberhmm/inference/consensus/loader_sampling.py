@@ -31,7 +31,7 @@ def policy(options):
                 tile_bp=opt.tile_bp, tile_step_bp=opt.tile_step_bp)
 
 
-def scan(paths, region, minimum_mapq):
+def scan(paths, region, minimum_mapq, record_gate=None):
     """Counts and cheap candidates; never access auxiliary tags or sequence."""
     import pysam
     from .bam import _resolve_bam_fetch_region
@@ -45,6 +45,8 @@ def scan(paths, region, minimum_mapq):
                 if is_marked_chimera(read):
                     continue
                 if read.is_unmapped or read.is_secondary or read.is_supplementary or read.mapping_quality < minimum_mapq:
+                    continue
+                if record_gate is not None and not record_gate.keeps(read):
                     continue
                 rows.append((read.query_name, read.reference_start, read.reference_end))
     return seen, rows
@@ -131,7 +133,7 @@ def load_sampled(state, request, options, progress, sampling, load):
         ds = state.get_dataset(dsid)
         chemistry = request.get('chemistry_overrides', {}).get(dsid) or getattr(ds, 'family_scan_chemistry', None)
         margins[dsid] = margin * (2 if chemistry in ('ddda', 'dddb') else 1)
-        scans[dsid] = scan(ds.paths, request, options['input'].minimum_mapq)
+        scans[dsid] = scan(ds.paths, request, options['input'].minimum_mapq, request.get('_record_gate'))
         if any(not name for name, _, _ in scans[dsid][1]):
             progress('loading', 'An unnamed BAM record requires full loading for stable unit identities')
             return load(state, request, options, progress)

@@ -392,10 +392,16 @@ class NucModule(ScanModuleBase):
         from fiberhmm.nuc.thinning import calibrate_thin, load_population
         from fiberhmm.scan.reads import passes
         params = self._params(settings)
+        from fiberhmm.scan.reads import record_gate
         filters = inputs.read_policy['filters']
+        gate = record_gate(filters, [p for d in inputs.datasets for p in d.paths])
 
         def read_filter(r):
-            return passes(r, filters)
+            if not passes(r, filters):
+                return False
+            if gate is not None and gate.transforms:
+                gate.transform(r)        # the quality gates, before the calibration reads the record's calls
+            return True
         scope = settings['calibration_scope']
         out = {'schema': CAL_SCHEMA, 'source': settings['calibration'], 'scope': scope, 'regions': {},
                'datasets': {}}
