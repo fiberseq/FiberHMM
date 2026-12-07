@@ -13,6 +13,7 @@ This module is a port: names and rules follow FiberBrowser's. It never imports F
 """
 from __future__ import annotations
 
+import array
 import hashlib
 import json
 import math
@@ -647,7 +648,7 @@ class _Section:
         self.names = []
 
 
-def _rewrite_ma(read, tags, gates, fire_file: bool, legacy) -> None:
+def _rewrite_ma(read, tags, gates, fire_file: bool, legacy, protect_msp: bool = False) -> None:
     """Drop the MA intervals the quality gates reject, keeping AQ bytes and AN names aligned and every other
     group and tag as it was. A section left without intervals stays as an explicitly empty group (FiberBrowser
     keeps an emptied layer, so readers do not fall back to legacy tags)."""
@@ -745,7 +746,25 @@ def _rewrite_ma(read, tags, gates, fire_file: bool, legacy) -> None:
         elif s.name == 'fire' and fire_file:
             fire_scored = True
             names = [FIRE_QUALITY] * len(s.spec)
-        if s.name == 'nuc':
+        if quals and read.is_reverse and (read.query_length or 0) and \
+                (frame == 'all' or frame.is_molecular(s.name, s.strand)):
+            # A flipped molecular-frame reverse read: FiberBrowser swaps its left/right edge bytes into genomic
+            # orientation before any gate reads them.
+            li = names.index('el') if 'el' in names else (names.index('lq') if 'lq' in names else (
+                names.index('q1') if s.name in ('nuc_sr', 'tf_sr') and 'q1' in names else -1))
+            ri = names.index('er') if 'er' in names else (names.index('rq') if 'rq' in names else (
+                names.index('q2') if s.name in ('nuc_sr', 'tf_sr') and 'q2' in names else -1))
+            if li >= 0 and ri >= 0:
+                swapped = []
+                for q in quals:
+                    q = list(q)
+                    if li < len(q) and ri < len(q):
+                        q[li], q[ri] = q[ri], q[li]
+                    swapped.append(q)
+                quals = swapped
+        if protect_msp and s.name in ('msp', 'fire'):
+            keep = [True] * len(quals)
+        elif s.name == 'nuc':
             # The read track's footprints: an nq gate keeps the nucleosome calls whose first byte (nq) reaches it.
             nq_gates = [g for g in gates if _layer_matches(g['layer'], 'nuc') and g['quality_name'] == 'nq']
             other = [g for g in gates if g not in nq_gates]
@@ -888,21 +907,30 @@ class RecordGate:
         fire_file = self._fire_file(header, path) if needs_fire else False
         if 'legacy' not in ctx:
             ctx['legacy'] = legacy_frame(header)
-        for tags in (('MA', 'AQ', 'AN'), ('Ma', 'Aq', 'An')):
-            if read.has_tag(tags[0]):
-                _rewrite_ma(read, tags, self.quality, fire_file, ctx['legacy'])
-        has_ma_nuc = has_ma_msp = False
         arrays = ma_call_arrays(_read_ma_tags(read, ctx['frame']), read_length=read.query_length or 0,
                                 is_reverse=bool(read.is_reverse))
         has_ma_nuc, has_ma_msp = 'nuc' in arrays, 'msp' in arrays
+        # A record whose footprints are the stretches between its MSPs (no MA nuc group, no ns/nl): FiberBrowser
+        # derives its footprints before the gates run, so its MSPs are not gated here (dropping one would turn an
+        # accessible stretch into a footprint for every reader that takes the complement).
+        protect_msp = not has_ma_nuc and _array_pair(read, 'ns', 'nl')[0] is None
+        for tags in (('MA', 'AQ', 'AN'), ('Ma', 'Aq', 'An')):
+            if read.has_tag(tags[0]):
+                _rewrite_ma(read, tags, self.quality, fire_file, ctx['legacy'], protect_msp)
         nq_gates = [g for g in self.quality if _layer_matches(g['layer'], 'nuc') and g['quality_name'] == 'nq']
         if nq_gates and not has_ma_nuc:
             _filter_legacy_pair(read, 'ns', 'nl', 'nq', ('lq', 'rq'),
                                 lambda q: all(q >= g['min_value'] for g in nq_gates))
         fire_gates = [g for g in self.quality if _layer_matches(g['layer'], 'fire') and g['quality_name'] == 'aq']
-        if fire_gates and fire_file and not has_ma_msp and read.has_tag('aq'):
-            values = list(read.get_tag('aq'))
-            if values:
+        if fire_gates and fire_file and not has_ma_msp and not protect_msp:
+            # Legacy MSPs of a FIRE file: scored by their aq (fibertools <= 0.12), an MSP without one scores 0
+            # (FiberBrowser apply_msp_quality_source), so the gate keeps only scored FIRE elements.
+            if not read.has_tag('aq'):
+                starts, lengths = _array_pair(read, 'as', 'al')
+                if starts is not None and len(starts):
+                    from fiberhmm.io.ma_tags import replace_read_tags
+                    replace_read_tags(read, {'as': (array.array('I', []), None), 'al': (array.array('I', []), None)})
+            else:
                 _filter_legacy_pair(read, 'as', 'al', 'aq', (),
                                     lambda q: all(q >= g['min_value'] for g in fire_gates))
 

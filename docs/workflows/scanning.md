@@ -201,6 +201,42 @@ Manifest file paths and annotated BAM names describe the snapshot files and may
 differ. [Scan directory format](../reference/scan-format.md) describes the
 identities. `--inspect` includes `units.zones`.
 
+## Read filters
+
+The read policy can carry FiberBrowser's read-track filters, so a scan reads
+the records the browser shows (FiberBrowser sends them with every scan):
+
+```json
+{"read_policy": {"filters": {
+  "min_footprints": 5, "uncalled": "exclude", "min_fp_quality": 0,
+  "signal": {"hideBackground": true},
+  "quality": [{"layer": "fire", "quality_name": "aq", "min_value": 230}]}}}
+```
+
+- `min_footprints` (default 0): keep a record with at least this many
+  footprint calls over the whole record: its `MA` nucleosome calls that place
+  on the reference, else its `ns`/`nl` calls, else the stretches between its
+  accessible calls, else its `MA` footprint annotations (a TF-only record).
+- `uncalled` (`include` or `exclude`, default `include`): `exclude` drops
+  records without footprint calls (no non-empty `MA` nuc/msp/tf group, no
+  non-empty `ns`/`nl` or `as`/`al` pair).
+- `min_fp_quality` (0-255, default 0): only nucleosome calls of at least this
+  quality (`MA` nuc `nq`, legacy `nq`) count toward `min_footprints`; a record
+  none of whose scored calls reaches it is dropped.
+- `signal` (default `{}`): the signal predicates `hideBackground`,
+  `excludeUnscored`, `requireDetectable` and `requireStructure`, read from
+  each record's `bg`/`me`/`db` tags and the `FIBERHMM-SIGNAL` header.
+- `quality` (default `[]`): layer quality gates. Each drops the intervals of
+  the matching `MA` groups whose quality is below `min_value` before any
+  module reads them (`fire` gates read FIRE scores, as FiberBrowser does).
+  The annotated BAMs keep the source calls unchanged.
+
+QC-fail and supplementary records are exempt from the first three. Every
+module (`fp`, `nfr`, `peaks`, `nuc`) and calibration reads through them. At
+their defaults they are left out of the manifest's read policy, so a default
+scan keeps the scan ID of FiberHMM 3.3.0; any other value is part of the scan
+ID, and `--continue` refuses a scan made with other filters.
+
 ## Signal-BAM inputs
 
 An explicit `signal-bam` input is an already called BAM with producer-supplied

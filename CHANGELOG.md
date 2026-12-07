@@ -1,5 +1,23 @@
 # Changelog
 
+## 3.3.1
+
+### Added
+
+- **Scans follow FiberBrowser's read filters.** The scan read policy takes
+  five new filters: `min_footprints`, `uncalled`, `min_fp_quality`, `signal`
+  and `quality` (layer quality gates such as FIRE quality). They apply to
+  every module (`fp`, `nfr`, `peaks`, `nuc`), to calibration and to worker
+  processes, with FiberBrowser's rules for each record (ported, record for
+  record). QC-fail and supplementary records are exempt from the footprint
+  filters. Quality gates drop `MA` intervals from the records the modules
+  read; annotated BAMs keep the source calls. Filters other than the defaults
+  are part of the scan ID. At their defaults nothing changes: the scan ID,
+  manifest and tables are those of 3.3.0. Pairs with FiberBrowser 3.1.3. See
+  [Scanning](docs/workflows/scanning.md#read-filters).
+- `consensus.bam.load_bam_payload(..., record_gate=...)` takes the same
+  filters (Python API; the `fiberhmm-consensus` command line is unchanged).
+
 ## 3.3.0
 
 ### Changed

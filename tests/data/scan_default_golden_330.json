@@ -1,0 +1,97 @@
+{
+ "_about": "fiberhmm-scan 3.3.0 (5308dc2c), default read policy: --genome --modules fp,nfr,peaks,nuc --chemistry hia5-pacbio --no-annotate; sha256 of each decompressed table",
+ "fh300": {
+  "read_policy": {
+   "callable_min_molecules": 5,
+   "caps": {
+    "max_discovery_molecules": 0,
+    "max_quantification_molecules": 0,
+    "sample_seed": 1
+   },
+   "filters": {
+    "chimeras": "exclude",
+    "duplicates": "exclude",
+    "min_mapq": 0,
+    "secondary": "exclude",
+    "strand": "both",
+    "supplementary": "include",
+    "unmapped": "exclude"
+   }
+  },
+  "tables": {
+   "callable.tsv.bgz": "26e78aa86ebdbdb62b237977d709fed5d0a78c522e8a22bbeac255b8a1098ac5",
+   "fp/classes.tsv.bgz": "5f680427ba78967e593eaa10a12bf74e87f3aaa825c1da621fe395db1698b6c4",
+   "fp/hits.tsv.bgz": "88aecf3171fe9b16f4d5c876871e5b9c9464a74dd7eb56bc483cfdbed216f4ea",
+   "fp/marks.tsv.bgz": "9fd6ea61b05336088f5ff4e4017d24d4be419aaf7aff3381c9718b1b54fecd4e",
+   "fp/states.tsv.bgz": "6fc3159ff654a451167acf48d86ca41386c9c51d6bdf57660bf1b58e07c020c2",
+   "fp/units.tsv.bgz": "344a78df9a30ee6d05adad4573105e83d636f626021cb4d4e34ff9d44de90fe8",
+   "fp/values.tsv.bgz": "11e55eae533ee108949d18606891397278db5baeb670309440abd984398427f0",
+   "nfr/hits.tsv.bgz": "a34b93d01cb8b54c3a5f5615cb0ec5f34116ba701e594be94004cf12c2b7eaa2",
+   "nfr/marks.tsv.bgz": "9fd6ea61b05336088f5ff4e4017d24d4be419aaf7aff3381c9718b1b54fecd4e",
+   "nfr/molecules.tsv.bgz": "125ac6d8a40946e624775b4021ac179ab4397316b4f6ac8afb47cc9841fb3063",
+   "nfr/states.tsv.bgz": "a60ce54d9886f29739f9faaa3344e1f3fd9fcf07d3bbda5d554be0b6b1f548f9",
+   "nfr/units.tsv.bgz": "344a78df9a30ee6d05adad4573105e83d636f626021cb4d4e34ff9d44de90fe8",
+   "nfr/values.tsv.bgz": "11e55eae533ee108949d18606891397278db5baeb670309440abd984398427f0",
+   "nfr/variants.tsv.bgz": "5f680427ba78967e593eaa10a12bf74e87f3aaa825c1da621fe395db1698b6c4",
+   "nuc/hits.tsv.bgz": "429c72e46b3c7c3be45702d855ae1e4a8268614f3a025ced37430c328698833b",
+   "nuc/marks.tsv.bgz": "fa8c8a83fa3caadae1836d4081f9d0348efe798eef9cd578e164cab911e50b9b",
+   "nuc/molecules.tsv.bgz": "654212587937dcdfe416776fcab8c31efbdbe0b89eb993ca9c169e2ec041b70e",
+   "nuc/states.tsv.bgz": "83171c223351fb9afcc2f410ef5d8434bbe1914fac1910704c3751beb7260ba1",
+   "nuc/units.tsv.bgz": "04075ace8431491bad267c9af39f94a10161cdbc314716f8e46e9cff12379fcf",
+   "nuc/values.tsv.bgz": "11e55eae533ee108949d18606891397278db5baeb670309440abd984398427f0",
+   "peaks/hits.tsv.bgz": "ab79666128113da0a51c62036aea387fe153fbf019b00434e703cef6f0f78f0c",
+   "peaks/marks.tsv.bgz": "9fd6ea61b05336088f5ff4e4017d24d4be419aaf7aff3381c9718b1b54fecd4e",
+   "peaks/states.tsv.bgz": "5d3b782cee8c5f456f5cfc55c42e7a47758dc6b6d5648be13093692be97dc717",
+   "peaks/units.tsv.bgz": "04075ace8431491bad267c9af39f94a10161cdbc314716f8e46e9cff12379fcf",
+   "peaks/values.tsv.bgz": "ade4162cfb55d0967b6ef904da0139f4d12efd800d9d79bc9e8584beddc225a7",
+   "units.tsv.bgz": "82f6a92370c1d88e0bc8b2416bf06537b0a2f1ead4cdc3970578dbfd20779f4f"
+  }
+ },
+ "fh321_ft13": {
+  "read_policy": {
+   "callable_min_molecules": 5,
+   "caps": {
+    "max_discovery_molecules": 0,
+    "max_quantification_molecules": 0,
+    "sample_seed": 1
+   },
+   "filters": {
+    "chimeras": "exclude",
+    "duplicates": "exclude",
+    "min_mapq": 0,
+    "secondary": "exclude",
+    "strand": "both",
+    "supplementary": "include",
+    "unmapped": "exclude"
+   }
+  },
+  "tables": {
+   "callable.tsv.bgz": "26e78aa86ebdbdb62b237977d709fed5d0a78c522e8a22bbeac255b8a1098ac5",
+   "fp/classes.tsv.bgz": "5f680427ba78967e593eaa10a12bf74e87f3aaa825c1da621fe395db1698b6c4",
+   "fp/hits.tsv.bgz": "88aecf3171fe9b16f4d5c876871e5b9c9464a74dd7eb56bc483cfdbed216f4ea",
+   "fp/marks.tsv.bgz": "9fd6ea61b05336088f5ff4e4017d24d4be419aaf7aff3381c9718b1b54fecd4e",
+   "fp/states.tsv.bgz": "6fc3159ff654a451167acf48d86ca41386c9c51d6bdf57660bf1b58e07c020c2",
+   "fp/units.tsv.bgz": "4e775b404b1891c606207192609cfd9ffe3f23540934d14b98cb08fc7f718997",
+   "fp/values.tsv.bgz": "11e55eae533ee108949d18606891397278db5baeb670309440abd984398427f0",
+   "nfr/hits.tsv.bgz": "a34b93d01cb8b54c3a5f5615cb0ec5f34116ba701e594be94004cf12c2b7eaa2",
+   "nfr/marks.tsv.bgz": "9fd6ea61b05336088f5ff4e4017d24d4be419aaf7aff3381c9718b1b54fecd4e",
+   "nfr/molecules.tsv.bgz": "e2fa9db30dc28e592feae53afb4225fc790be5eff89f32a193fedd2a0fc7eaa8",
+   "nfr/states.tsv.bgz": "a60ce54d9886f29739f9faaa3344e1f3fd9fcf07d3bbda5d554be0b6b1f548f9",
+   "nfr/units.tsv.bgz": "4e775b404b1891c606207192609cfd9ffe3f23540934d14b98cb08fc7f718997",
+   "nfr/values.tsv.bgz": "11e55eae533ee108949d18606891397278db5baeb670309440abd984398427f0",
+   "nfr/variants.tsv.bgz": "5f680427ba78967e593eaa10a12bf74e87f3aaa825c1da621fe395db1698b6c4",
+   "nuc/hits.tsv.bgz": "429c72e46b3c7c3be45702d855ae1e4a8268614f3a025ced37430c328698833b",
+   "nuc/marks.tsv.bgz": "7ae9cfc45bb2ded1f88e05f0b23ad55220ec9a93c6e919217fee7170ff5d46be",
+   "nuc/molecules.tsv.bgz": "6b1398bd4b02cd402f6d8409376b0c32b3f5eb4fac53e3dd0ade1785ed20d102",
+   "nuc/states.tsv.bgz": "83171c223351fb9afcc2f410ef5d8434bbe1914fac1910704c3751beb7260ba1",
+   "nuc/units.tsv.bgz": "04075ace8431491bad267c9af39f94a10161cdbc314716f8e46e9cff12379fcf",
+   "nuc/values.tsv.bgz": "11e55eae533ee108949d18606891397278db5baeb670309440abd984398427f0",
+   "peaks/hits.tsv.bgz": "1d2e8106b02baf3214b596b9aad4d584c6bfff079fc13a03856f31ecbd92c12a",
+   "peaks/marks.tsv.bgz": "9fd6ea61b05336088f5ff4e4017d24d4be419aaf7aff3381c9718b1b54fecd4e",
+   "peaks/states.tsv.bgz": "5d3b782cee8c5f456f5cfc55c42e7a47758dc6b6d5648be13093692be97dc717",
+   "peaks/units.tsv.bgz": "04075ace8431491bad267c9af39f94a10161cdbc314716f8e46e9cff12379fcf",
+   "peaks/values.tsv.bgz": "e97fb4a19b2a5298bcfbb780ffae7cbd031813cb0c53dc132168e8130574425b",
+   "units.tsv.bgz": "82f6a92370c1d88e0bc8b2416bf06537b0a2f1ead4cdc3970578dbfd20779f4f"
+  }
+ }
+}

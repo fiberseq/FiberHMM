@@ -398,6 +398,9 @@ def transferable_states(scan, type_id, positions, width, mi, regions=None):
     pos = np.array([p for c, p in positions], dtype=np.int64)
     start, end = pos - width // 2, pos + (width + 1) // 2
     h, m, st = [], [], []
+    from fiberhmm.scan.reads import record_gate
+    gate = record_gate(scan.manifest['read_policy']['filters'],
+                       [f['path'] for ds in scan.manifest['datasets'] for f in ds['files']])
     for ds in scan.manifest['datasets']:
         for f in ds['files']:
             with pysam.AlignmentFile(f['path'], 'rb') as bam:
@@ -410,6 +413,8 @@ def transferable_states(scan, type_id, positions, width, mi, regions=None):
                     for read in bam.fetch(c, max(0, int(start[ix].min())), int(end[ix].max())):
                         if not passes(read, scan.manifest['read_policy']['filters']):
                             continue
+                        if gate is not None and gate.transforms:
+                            gate.transform(read, f['path'])     # the scan's quality gates (3.3.1)
                         nucs = reader.nucleosomes(read) if type_id == 'nfr.region' else None
                         if type_id == 'nfr.region' and nucs is None:
                             continue

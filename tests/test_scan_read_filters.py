@@ -361,3 +361,266 @@ def test_consensus_loader_follows_the_gate(tmp_path):
     n_full = sum(len(s['units']) for s in full['strata'])
     n_some = sum(len(s['units']) for s in some['strata'])
     assert 0 < n_some < n_full
+
+
+# ------------------------------------------------------------------ every key through every module, in workers
+def _locus_variant(src, dst):
+    """The DddA locus with per-call qualities (nuc.Q nq, tf.QQQ tq/el/er) and schema 5 signal annotations."""
+    import random
+    rng = random.Random(7)
+    with pysam.AlignmentFile(src) as bam:
+        header = bam.header.to_dict()
+        header.setdefault('CO', []).append(SIGNAL_CO)
+        records = list(bam.fetch(until_eof=True))
+    with pysam.AlignmentFile(str(dst), 'wb', header=header) as out:
+        for i, r in enumerate(records):
+            a = pysam.AlignedSegment.fromstring(r.to_string(), out.header)
+            parts, aq = a.get_tag('MA').split(';'), []
+            for k, part in enumerate(parts[1:], 1):
+                head, body = part.split(':', 1)
+                n = len([t for t in body.split(',') if t])
+                if head == 'nuc.':
+                    parts[k] = 'nuc.Q:' + body
+                    aq += [rng.choice((40, 120, 220)) for _ in range(n)]
+                elif head == 'tf.':
+                    parts[k] = 'tf.QQQ:' + body
+                    aq += [b for _ in range(n) for b in (rng.choice((30, 200)), 255, 255)]
+            a.set_tag('MA', ';'.join(parts))
+            a.set_tag('AQ', array.array('B', aq))
+            status = ('background', 'detectable', 'detectable')[i % 3]
+            a.set_tag('bg', 1 if status == 'background' else 0)
+            a.set_tag('me', _me(status, 'supported' if i % 2 else None))
+            out.write(a)
+    pysam.index(str(dst))
+    return str(dst)
+
+
+@pytest.fixture(scope='module')
+def locus_variant(tmp_path_factory):
+    from fiberhmm.scan.testing import write_daf_locus_bam
+    d = tmp_path_factory.mktemp('variant')
+    return _locus_variant(write_daf_locus_bam(d / 'locus.bam'), d / 'variant.bam')
+
+
+def _locus_scan(out, path, filters=None, cores=1, annotate=False):
+    from fiberhmm.scan import plan, run_units
+    units = plan({'chr1': 6000}, genome=True, unit_bp=2000, stride_bp=2000)
+    params = {'nfr': {'nfr': {'bootstrap': 0, 'kmax': 3, 'splits': 2}}}
+    run_units([{'dataset_id': 'x', 'paths': [path]}], units, modules=['fp', 'nfr', 'peaks', 'nuc'], params=params,
+              out=out, annotate=annotate, read_policy={'filters': filters} if filters else None, cores=cores)
+    return out
+
+
+def _tables(d):
+    from fiberhmm.scan.tables import read_all
+    return {str(p.relative_to(d)): read_all(p) for p in sorted(d.rglob('*.tsv.bgz')) if 'work' not in p.parts}
+
+
+@pytest.fixture(scope='module')
+def locus_default(tmp_path_factory, locus_variant):
+    out = tmp_path_factory.mktemp('scans') / 'default'
+    return _locus_scan(out, locus_variant)
+
+
+@pytest.mark.parametrize('filters', [
+    {'min_fp_quality': 200},
+    {'signal': {'hideBackground': True}},
+    {'quality': [{'layer': 'nuc', 'quality_name': 'nq', 'min_value': 100},
+                 {'layer': 'tf', 'quality_name': 'tq', 'min_value': 100}]},
+], ids=['min_fp_quality', 'signal', 'quality'])
+def test_each_key_reaches_the_modules_in_workers(tmp_path, locus_variant, locus_default, filters):
+    one = _locus_scan(tmp_path / 'one', locus_variant, filters)
+    many = _locus_scan(tmp_path / 'many', locus_variant, filters, cores=3)
+    assert _tables(one) == _tables(many)
+    base = _tables(locus_default)
+    mine = _tables(one)
+    changed = [k for k in base if base[k] != mine.get(k)]
+    assert changed, 'the filter changed nothing'
+    m0, m1 = (json.loads((d / 'manifest.json').read_text()) for d in (locus_default, one))
+    assert m0['scan_id'] != m1['scan_id']
+    for key, value in filters.items():
+        assert m1['read_policy']['filters'][key] == value
+
+
+def test_annotated_bam_keeps_the_source_calls(tmp_path, locus_variant):
+    """Quality gates change what the modules read, never the source record an annotated BAM carries."""
+    out = _locus_scan(tmp_path / 'ann', locus_variant,
+                      {'quality': [{'layer': 'nuc', 'quality_name': 'nq', 'min_value': 100}]}, annotate=True)
+    bams = [p for p in out.rglob('*.bam') if 'work' not in p.parts]
+    assert bams
+    with pysam.AlignmentFile(locus_variant) as src:
+        source = {r.query_name: r for r in src.fetch(until_eof=True)}
+    derived = 0
+    for path in bams:
+        with pysam.AlignmentFile(str(path)) as bam:
+            for r in bam.fetch(until_eof=True):
+                s = source[r.query_name]
+                ma, src_ma = r.get_tag('MA').split(';'), s.get_tag('MA').split(';')
+                assert ma[:len(src_ma)] == src_ma                      # the source groups, unchanged and first
+                assert list(r.get_tag('AQ'))[:len(s.get_tag('AQ'))] == list(s.get_tag('AQ'))
+                derived += len(ma) > len(src_ma)
+    assert derived
+
+
+# ------------------------------------------------------------------ live FiberBrowser parity (optional)
+def _browser():
+    import os
+    import sys
+    from pathlib import Path
+    base = os.environ.get('FIBERHMM_TEST_FIBERBROWSER')
+    if not base or not Path(base, 'services', 'bam_tags.py').is_file():
+        pytest.skip('set FIBERHMM_TEST_FIBERBROWSER to a FiberBrowser browser/ directory')
+    if base not in sys.path:
+        sys.path.insert(0, base)
+
+
+def test_live_browser_record_rules(tmp_path, golden_bam):
+    """FiberBrowser's own record rules on the golden records, the signal records and the locus."""
+    import itertools
+    _browser()
+    from services import bam_tags as bt, signal_evidence as se
+    from fiberhmm.io.annotation_frame import ma_group_frame_of
+    from fiberhmm.scan.read_filters import (keeps_signal, passes_call_rule, record_footprint_count,
+                                            record_has_calls, signal_header)
+    from fiberhmm.scan.testing import write_daf_locus_bam, write_synthetic_bam
+    paths = [golden_bam, write_golden_bam(tmp_path / 's.bam', SIGNAL_RECORDS, {'CO': [SIGNAL_CO]}),
+             write_golden_bam(tmp_path / 'n.bam', SIGNAL_RECORDS),
+             write_synthetic_bam(tmp_path / 'syn.bam', length=60_000),
+             _locus_variant(write_daf_locus_bam(tmp_path / 'l.bam'), tmp_path / 'v.bam')]
+    for path in paths:
+        with pysam.AlignmentFile(path) as bam:
+            prov_fh, prov_fb = signal_header(bam.header), se.signal_header(bam.header)
+            for r in bam.fetch(until_eof=True):
+                frame = ma_group_frame_of(r.header)
+                assert record_has_calls(r) == bt.read_has_footprint_calls(r)
+                for q in (0, 100, 201):
+                    assert record_footprint_count(r, frame, q) == bt.record_footprint_count(r, q)
+                # min_fp_quality without a threshold is FiberHMM's addition (records with no call reaching it
+                # are dropped, as the read track draws none of their footprints): compared with a threshold
+                for hide, mf, q in itertools.product((False, True), (0, 1, 3, 5, 56), (0, 100)):
+                    q = q if mf else 0
+                    assert passes_call_rule(r, frame, uncalled='exclude' if hide else 'include', min_footprints=mf,
+                                            min_fp_quality=q) == bt.record_passes_call_rule(r, hide, mf, q)
+                for key in se.FILTER_KEYS:
+                    with se.signal_filters_for_request({key: True}):
+                        want = se.record_keeps_signal(r, prov_fb)
+                    assert keeps_signal(r, {key: True}, prov_fh) == want
+
+
+QUALITY_RECORDS = [
+    ('nucQ', 0, '1000M', {'MA': _ma(1000, nuc_Q=NUC6, msp_=[(147, 13), (307, 13)]), 'AQ': [50, 100, 150, 200, 250, 255]}),
+    ('nucQQQ', 16, '1000M', {'MA': _ma(1000, nuc_QQQ=NUC6[:3], tf_QQQ=[(600, 20), (700, 20)]),
+                             'AQ': [50, 10, 250, 200, 250, 10, 255, 1, 1, 90, 255, 100, 130, 10, 250]}),
+    ('tfonly', 0, '1000M', {'MA': _ma(1000, tf_QQQ=[(100, 20), (300, 20), (500, 30)]),
+                            'AQ': [50, 255, 255, 150, 100, 200, 250, 250, 250]}),
+    ('fire', 0, '1000M', {'MA': _ma(1000, nuc_Q=NUC6[:2], msp_=[(400, 60), (600, 60), (800, 60)],
+                                    fire_Q=[(400, 60), (800, 61)]), 'AQ': [200, 200, 240, 100]}),
+    ('shortaq', 0, '1000M', {'MA': _ma(1000, nuc_Q=NUC6[:3]), 'AQ': [200]}),
+    ('msponly', 0, '1000M', {'MA': _ma(1000, msp_=[(100, 60), (400, 60)])}),
+    ('legacy_asonly', 0, '1000M', {'as': [147, 307], 'al': [13, 13], 'aq': [240, 10]}),
+    ('legacy', 0, '1000M', {'ns': [0, 160, 320], 'nl': [147, 147, 147], 'nq': [50, 150, 250], 'as': [147, 307],
+                            'al': [13, 13]}),
+]
+QUALITY_GATES = {
+    'nq150': [{'layer': 'nuc', 'quality_name': 'nq', 'min_value': 150}],
+    'tq100': [{'layer': 'tf', 'quality_name': 'tq', 'min_value': 100}],
+    'el200': [{'layer': 'tf', 'quality_name': 'el', 'min_value': 200}],
+    'star_tq': [{'layer': '*', 'quality_name': 'tq', 'min_value': 100}],
+    'fire230': [{'layer': 'fire', 'quality_name': 'aq', 'min_value': 230}],
+    'tf_missing': [{'layer': 'tf', 'quality_name': 'zz', 'min_value': 5}],
+}
+# Declared differences, per FiberBrowser layer (its footprints always agree):
+# - a nuc.Q group (one byte, which FiberBrowser's layer parser names q0) under an nq gate: FiberBrowser's nuc
+#   *layer* fails closed (empty) while its footprints keep the calls reaching nq; FiberHMM keeps those calls;
+# - an MSP-only record under an MSP/FIRE gate: its footprints are the stretches between MSPs, so FiberHMM does not
+#   gate the MSPs (FiberBrowser hides them in its msp layer only).
+QUALITY_DECLARED = {('nq150', 'nucQ', 'nuc'), ('nq150', 'fire', 'nuc'), ('nq150', 'shortaq', 'nuc'),
+                    ('fire230', 'msponly', 'msp')}
+
+
+@pytest.mark.parametrize('gates', sorted(QUALITY_GATES))
+def test_live_browser_quality_gates(tmp_path, gates):
+    """Records gated by FiberHMM and loaded by FiberBrowser unfiltered show what FiberBrowser shows with its
+    quality filters: the same footprints and the same layer intervals (bar QUALITY_DECLARED)."""
+    import copy
+    _browser()
+    from services.compact_read_loader import build_compact_reads_from_bam
+    from services.read_quality_filters import apply_quality_filters
+    path = write_golden_bam(tmp_path / 'q.bam', [])
+    path = tmp_path / 'base.bam'
+    with pysam.AlignmentFile(str(path) + '.u', 'wb', header=HEADER) as out:
+        for i, (name, flag, cigar, tags) in enumerate(QUALITY_RECORDS):
+            a = pysam.AlignedSegment(out.header)
+            a.query_name, a.flag, a.reference_id, a.reference_start = name, flag, 0, 100 + 10 * i
+            a.mapping_quality, a.cigarstring, a.query_sequence = 60, cigar, 'ACGT' * 250
+            for tag, value in tags.items():
+                a.set_tag(tag, array.array('B', value) if tag in ('AQ', 'nq', 'aq') else
+                          (array.array('I', value) if isinstance(value, list) else value))
+            out.write(a)
+    pysam.sort('-o', str(path), str(path) + '.u')
+    pysam.index(str(path))
+
+    def load(p):
+        return {r['id']: r for r in build_compact_reads_from_bam(str(p), CONTIG, 0, 2000, spanning_only=False,
+                                                                 include_layers=True, hide_terminal_gaps=False,
+                                                                 infer_legacy_layers=False)}
+
+    def view(r):
+        return (sorted(tuple(iv[:2]) for iv in r.get('intervals') or [] if iv[2] > 0),
+                {k: sorted(tuple(iv[:2]) for iv in v.get('intervals') or [])
+                 for k, v in (r.get('layers') or {}).items() if v.get('intervals')})
+    want = {k: view(apply_quality_filters(copy.deepcopy(v), QUALITY_GATES[gates])) for k, v in load(path).items()}
+    gate = record_gate({'quality': QUALITY_GATES[gates]}, [str(path)])
+    with pysam.AlignmentFile(str(path)) as bam:
+        records = list(bam.fetch(until_eof=True))
+        header = bam.header.to_dict()
+    for r in records:
+        gate.transform(r, str(path))
+    gated = tmp_path / 'gated.bam'
+    with pysam.AlignmentFile(str(gated), 'wb', header=header) as out:
+        for r in records:
+            out.write(r)
+    pysam.index(str(gated))
+    got = {k: view(v) for k, v in load(gated).items()}
+    assert set(got) == set(want)
+    for name in want:
+        assert got[name][0] == want[name][0], name
+        layers = set(got[name][1]) | set(want[name][1])
+        for layer in layers:
+            if (gates, name, layer) in QUALITY_DECLARED:
+                continue
+            assert got[name][1].get(layer) == want[name][1].get(layer), (name, layer)
+
+
+# ------------------------------------------------------------------ 3.3.0 golden: the default policy is unchanged
+GOLDEN_330 = __import__('pathlib').Path(__file__).parent / 'data' / 'scan_default_golden_330.json'
+
+
+@pytest.mark.parametrize('explicit', [False, True], ids=['no_policy', 'explicit_defaults'])
+def test_default_policy_tables_equal_330(tmp_path, explicit):
+    """A default-policy scan of the real-tool fixtures gives 3.3.0's tables, row for row, and its read policy,
+    whether the new keys are absent or given at their defaults (as FiberBrowser sends them)."""
+    import gzip
+    import hashlib
+    import io
+    from contextlib import redirect_stdout
+    from pathlib import Path
+    from fiberhmm.scan.cli import main
+    golden = json.loads(GOLDEN_330.read_text())
+    fix = Path(__file__).parent / 'fixtures'
+    bams = {'fh321_ft13': fix / 'fire_contract' / 'fiberhmm3.2.1_call_ft0.13_fire.bam',
+            'fh300': fix / 'fibertools_frame' / 'fiberhmm3.0.0_call.bam'}
+    params = tmp_path / 'p.json'
+    params.write_text(json.dumps({'read_policy': {'filters': {'min_footprints': 0, 'uncalled': 'include',
+                                                              'min_fp_quality': 0, 'signal': {}, 'quality': []}}}))
+    for name, bam in bams.items():
+        d = tmp_path / name
+        with redirect_stdout(io.StringIO()):
+            assert main(['--bam', str(bam), '--genome', '--modules', 'fp,nfr,peaks,nuc', '--chemistry', 'hia5-pacbio',
+                         '--no-annotate', '--cores', '2', '-o', str(d)] + (['--parameters', str(params)] if explicit
+                                                                            else [])) == 0
+        manifest = json.loads((d / 'manifest.json').read_text())
+        assert manifest['read_policy'] == golden[name]['read_policy']
+        tables = {str(p.relative_to(d)): hashlib.sha256(gzip.decompress(p.read_bytes())).hexdigest()
+                  for p in sorted(d.rglob('*.tsv.bgz')) if 'work' not in p.parts}
+        assert tables == golden[name]['tables'], name

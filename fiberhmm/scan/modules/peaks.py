@@ -155,6 +155,7 @@ class PeaksModule(ScanModuleBase):
                                         include_duplicates=settings['include_duplicates'],
                                         include_chimeras=settings['include_chimeras'],
                                         row_rule=(calibration or {}).get('row_rule', 'view'),
+                                        min_fp_quality=int(inputs.read_policy['filters'].get('min_fp_quality', 0)),
                                         record_gate=gate)
                     n_reads += len(rows)
                     a, b = compute_scan_counts(rows, settings['signal_source'], hi - lo)
