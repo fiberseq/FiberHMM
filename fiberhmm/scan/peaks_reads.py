@@ -218,7 +218,7 @@ def terminal_gap_rejects(sorted_footprints, ref_start, ref_end, terminal_gap_thr
 
 def build_intervals_from_footprints(footprints, ref_start, ref_end, region_start, region_end, *,
                                     hide_terminal_gaps=True, terminal_gap_threshold=TERMINAL_GAP_THRESHOLD,
-                                    call_extent=None):
+                                    call_extent=None, nq_gate=0):
     """(intervals, terminal_filtered): ``[start, end, size]`` relative to region_start."""
     if not footprints:
         return [], False
@@ -226,8 +226,13 @@ def build_intervals_from_footprints(footprints, ref_start, ref_end, region_start
     if hide_terminal_gaps and terminal_gap_rejects(fps, ref_start, ref_end, terminal_gap_threshold, call_extent):
         return [], True
     out = []
+    # A layer quality gate on nq (FiberBrowser apply_quality_filters on the read's footprints): footprints below it
+    # leave the tiling, and their span stays unmeasured (no gap tile bridges it). Only when every footprint has nq.
+    gated = nq_gate > 0 and all(fp[3] is not None for fp in fps)
     for a, b, size, _i in walk_read_intervals([(fp[0], fp[1], fp[2]) for fp in fps], ref_start, ref_end,
                                               region_start, region_end, hide_terminal_gaps, call_extent=call_extent):
+        if gated and _i is not None and fps[_i][3] < nq_gate:
+            continue
         out.append([int(a - region_start), int(b - region_start), int(size)])
     return out, False
 
@@ -741,7 +746,7 @@ def lift_hidden_predicate(header):
 
 
 def _record_tiles(read, lo, hi, *, legacy, group_frame, hide_terminal_gaps, terminal_gap_threshold,
-                  short_terminal_footprint_bp, min_fp_quality, molecular_layers):
+                  short_terminal_footprint_bp, min_fp_quality, molecular_layers, nq_gate=0):
     """A record's tiles inside [lo, hi) as absolute ``[start, end, size]`` (deletion cuts applied), or None
     when FiberBrowser shows no row for it there."""
     ref_start, ref_end = read.reference_start, read.reference_end
@@ -838,7 +843,7 @@ def _record_tiles(read, lo, hi, *, legacy, group_frame, hide_terminal_gaps, term
     else:
         intervals, terminal_filtered = build_intervals_from_footprints(
             footprints, ref_start, ref_end, lo, hi, hide_terminal_gaps=hide_terminal_gaps,
-            terminal_gap_threshold=terminal_gap_threshold, call_extent=call_extent)
+            terminal_gap_threshold=terminal_gap_threshold, call_extent=call_extent, nq_gate=nq_gate)
         intervals = [[a + lo, b + lo, size] for a, b, size in intervals]
     if terminal_filtered and not has_explicit:
         return None
@@ -915,7 +920,8 @@ def compact_rows(bam, chrom, region_start, region_end, *, legacy_frame_value=Non
     hidden = lift_hidden_predicate(header)
     opts = dict(legacy=legacy, group_frame=group_frame, hide_terminal_gaps=hide_terminal_gaps,
                 terminal_gap_threshold=terminal_gap_threshold, short_terminal_footprint_bp=short_terminal_footprint_bp,
-                min_fp_quality=min_fp_quality, molecular_layers=molecular_layers)
+                min_fp_quality=min_fp_quality, molecular_layers=molecular_layers,
+                nq_gate=record_gate.nq_gate() if record_gate is not None else 0)
     rows = []
     for read in _anchors(bam, chrom, region_start, region_end, include_duplicates, row_rule, hidden, include_chimeras):
         if not read_has_footprint_calls(read):
@@ -928,7 +934,7 @@ def compact_rows(bam, chrom, region_start, region_end, *, legacy_frame_value=Non
             if not record_gate.keeps(read):
                 continue
             if record_gate.transforms:
-                record_gate.transform(read, _bam_filename(bam))
+                record_gate.transform(read, _bam_filename(bam), skip_nuc_nq=True)
         if row_rule == 'records':
             tiles = _record_tiles(read, read.reference_start, read.reference_end, **opts)
             if tiles:

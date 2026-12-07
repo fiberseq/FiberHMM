@@ -105,7 +105,7 @@ def write_golden_bam(path, extra=(), header_extra=None):
             a.cigarstring = cigar
             a.query_sequence = 'ACGT' * (a.infer_query_length() // 4) + 'A' * (a.infer_query_length() % 4)
             for tag, value in tags.items():
-                if tag in ('AQ', 'nq', 'aq'):
+                if tag in ('AQ', 'nq', 'aq') and isinstance(value, list):
                     a.set_tag(tag, array.array('B', value))
                 elif isinstance(value, list):
                     a.set_tag(tag, array.array('I', value))
@@ -624,3 +624,80 @@ def test_default_policy_tables_equal_330(tmp_path, explicit):
         tables = {str(p.relative_to(d)): hashlib.sha256(gzip.decompress(p.read_bytes())).hexdigest()
                   for p in sorted(d.rglob('*.tsv.bgz')) if 'work' not in p.parts}
         assert tables == golden[name]['tables'], name
+
+
+# ------------------------------------------------------------------ audit round 1
+def _one(tmp_path, tags, name='r', flag=0, header_extra=None):
+    path = write_golden_bam(tmp_path / f'{name}.bam', [(name, flag, '1000M', tags)], header_extra)
+    return path, _records(path)[name]
+
+
+def test_nq_gate_leaves_the_span_unmeasured_in_peaks_rows(tmp_path):
+    """FiberBrowser removes a gated footprint from the read's tiling: no gap tile bridges its span."""
+    from fiberhmm.scan.peaks_reads import compact_rows
+    nucs = [(100, 147), (300, 147), (500, 147)]
+    path, _r = _one(tmp_path, {'MA': _ma(1000, nuc_Q=nucs), 'AQ': [200, 20, 200]})
+    gate = record_gate({'quality': [{'layer': 'nuc', 'quality_name': 'nq', 'min_value': 100}]}, [path])
+    with pysam.AlignmentFile(path) as bam:
+        rows = compact_rows(bam, CONTIG, 0, 2000, record_gate=gate, hide_terminal_gaps=False,
+                            short_terminal_footprint_bp=0)
+    tiles = next(r for r in rows if r['id'] == 'r')['intervals']
+    off = 100 + 50 * len(GOLDEN)             # write_golden_bam places the extra record after the golden ones
+    middle = (off + 300, off + 447)
+    assert not any(a < middle[1] and b > middle[0] for a, b, _s in tiles)
+    assert sum(1 for t in tiles if t[2] > 0) == 2
+
+
+def test_gated_ma_nuc_does_not_fall_back_to_legacy_calls(tmp_path):
+    _p, r = _one(tmp_path, {'MA': _ma(1000, nuc_QQQ=[(100, 147)]), 'AQ': [20, 255, 255],
+                            'ns': [100], 'nl': [147], 'nq': [20]})
+    _gated(r, [{'layer': 'nuc', 'quality_name': 'nq', 'min_value': 100}])
+    assert r.get_tag('MA') == '1000;nuc.QQQ:' and not r.has_tag('ns') and not r.has_tag('nq')
+
+
+def test_short_aq_bytes_fail_a_gate_and_scalar_aq_does_not_crash(tmp_path):
+    _p, r = _one(tmp_path, {'MA': _ma(1000, tf_QQQ=[(100, 20), (300, 20)]), 'AQ': [200, 255, 255]})
+    _gated(r, [{'layer': 'tf', 'quality_name': 'tq', 'min_value': 100}])
+    assert r.get_tag('MA') == '1000;tf.QQQ:101-20'          # the call without bytes fails, as in FiberBrowser
+    _p, r = _one(tmp_path, {'MA': _ma(1000, nuc_QQQ=[(100, 147)]), 'AQ': 42}, name='s')
+    _gated(r, [{'layer': 'tf', 'quality_name': 'tq', 'min_value': 100}])
+    assert r.get_tag('MA') == _ma(1000, nuc_QQQ=[(100, 147)])
+
+
+def test_files_sharing_a_header_but_not_a_fire_verdict_are_refused(tmp_path):
+    fire = [('f', 0, '1000M', {'MA': _ma(1000, nuc_Q=[(0, 147)], msp_=[(400, 60)], fire_Q=[(400, 60)]),
+                               'AQ': [200, 240]})]
+    plain = [('p', 0, '1000M', {'MA': _ma(1000, nuc_Q=[(0, 147)], msp_=[(400, 60)]), 'AQ': [200]})]
+    a = write_golden_bam(tmp_path / 'a.bam', fire)
+    b = write_golden_bam(tmp_path / 'b.bam', plain)
+    gate = record_gate({'quality': [{'layer': 'fire', 'quality_name': 'aq', 'min_value': 230}]}, [a, b])
+    r = _records(b)['p']
+    with pytest.raises(ValueError, match='identical headers'):
+        gate.transform(r)
+    gate.transform(r, b)                                  # with its file: decided per file
+
+
+@pytest.mark.parametrize('gates', ['nq150', 'tq100', 'fire230'])
+def test_live_browser_peak_tiles_under_quality_gates(tmp_path, gates):
+    """The peaks module's per-read tiles (gaps included) equal FiberBrowser's reads after its quality filters."""
+    import copy
+    _browser()
+    from services.compact_read_loader import build_compact_reads_from_bam
+    from services.read_quality_filters import apply_quality_filters
+    from fiberhmm.scan.peaks_reads import compact_rows
+    path = write_golden_bam(tmp_path / 'q.bam', QUALITY_RECORDS)
+    gate = record_gate({'quality': QUALITY_GATES[gates]}, [path])
+    want = {}
+    for r in build_compact_reads_from_bam(path, CONTIG, 0, 3000, spanning_only=False, include_layers=False,
+                                          short_terminal_footprint_bp=90, hide_terminal_gaps=True,
+                                          terminal_gap_threshold=500):
+        r = apply_quality_filters(copy.deepcopy(r), QUALITY_GATES[gates])
+        if r is not None:
+            want[r['id']] = [list(iv[:3]) for iv in r['intervals']]
+    with pysam.AlignmentFile(path) as bam:
+        got = {r['id']: r['intervals'] for r in compact_rows(bam, CONTIG, 0, 3000, record_gate=gate)}
+    declared = {'msponly'} if gates == 'fire230' else set()
+    for name in {n for n, *_r in QUALITY_RECORDS}:
+        if name in declared:
+            continue
+        assert got.get(name) == want.get(name), name
