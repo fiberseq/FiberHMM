@@ -119,14 +119,8 @@ def _ma_has_call_group(ma: str) -> bool:
 
 def _array_pair(read, start_tag, length_tag):
     """FiberBrowser ``interval_tag_pair``: both tags present and both arrays, else (None, None)."""
-    try:
-        starts = read.get_tag(start_tag)
-        lengths = read.get_tag(length_tag)
-    except KeyError:
-        return None, None
-    if isinstance(starts, (int, float, str, bytes)) or isinstance(lengths, (int, float, str, bytes)):
-        return None, None
-    return starts, lengths
+    from fiberhmm.io.legacy_tags import browser_interval_pair
+    return browser_interval_pair(read, start_tag, length_tag)
 
 
 def record_has_calls(read) -> bool:

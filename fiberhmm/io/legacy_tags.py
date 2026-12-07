@@ -51,6 +51,20 @@ def array_tag_pair(read, start_tag: str, length_tag: str) -> Optional[Tuple[List
     return starts, lengths
 
 
+def browser_interval_pair(read, start_tag: str, length_tag: str):
+    """FiberBrowser's ``bam_tags.interval_tag_pair``: the two tags' values when both are present and neither is
+    a number or a string (lengths may differ), else ``(None, None)``. Only for ports of FiberBrowser's record rules
+    (``fiberhmm.scan.read_filters``), which must count such pairs as the browser does."""
+    try:
+        starts = read.get_tag(start_tag)
+        lengths = read.get_tag(length_tag)
+    except KeyError:
+        return None, None
+    if isinstance(starts, (int, float, str, bytes)) or isinstance(lengths, (int, float, str, bytes)):
+        return None, None
+    return starts, lengths
+
+
 def raw_array_tag_pair(read, start_tag: str, length_tag: str):
     """The tags' own values (pysam B-arrays, compact to pickle) when they form a
     valid pair by :func:`array_tag_pair`'s rule, else None."""

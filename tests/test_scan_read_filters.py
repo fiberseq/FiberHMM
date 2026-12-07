@@ -668,8 +668,18 @@ def test_files_sharing_a_header_but_not_a_fire_verdict_are_refused(tmp_path):
     fire = [('f', 0, '1000M', {'MA': _ma(1000, nuc_Q=[(0, 147)], msp_=[(400, 60)], fire_Q=[(400, 60)]),
                                'AQ': [200, 240]})]
     plain = [('p', 0, '1000M', {'MA': _ma(1000, nuc_Q=[(0, 147)], msp_=[(400, 60)]), 'AQ': [200]})]
-    a = write_golden_bam(tmp_path / 'a.bam', fire)
-    b = write_golden_bam(tmp_path / 'b.bam', plain)
+    def write(path, records):
+        with pysam.AlignmentFile(str(path), 'wb', header=HEADER) as out:
+            for name, flag, cigar, tags in records:
+                x = pysam.AlignedSegment(out.header)
+                x.query_name, x.flag, x.reference_id, x.reference_start = name, flag, 0, 100
+                x.mapping_quality, x.cigarstring, x.query_sequence = 60, cigar, 'ACGT' * 250
+                x.set_tag('MA', tags['MA'])
+                x.set_tag('AQ', array.array('B', tags['AQ']))
+                out.write(x)
+        pysam.index(str(path))
+        return str(path)
+    a, b = write(tmp_path / 'a.bam', fire), write(tmp_path / 'b.bam', plain)
     gate = record_gate({'quality': [{'layer': 'fire', 'quality_name': 'aq', 'min_value': 230}]}, [a, b])
     r = _records(b)['p']
     with pytest.raises(ValueError, match='identical headers'):
