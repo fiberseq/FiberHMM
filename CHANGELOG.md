@@ -14,7 +14,7 @@
   read; annotated BAMs keep the source calls. Filters other than the defaults
   are part of the scan ID. At their defaults nothing changes: the scan ID,
   manifest and tables are those of 3.3.0. Pairs with FiberBrowser 3.1.3. See
-  [Scanning](docs/workflows/scanning.md#read-filters).
+  [Scanning](https://fiberseq.github.io/FiberHMM/workflows/scanning/#read-filters).
 - `consensus.bam.load_bam_payload(..., record_gate=...)` takes the same
   filters (Python API; the `fiberhmm-consensus` command line is unchanged).
 
