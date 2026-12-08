@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import array
 import json
+import math
 
 import pytest
 
@@ -600,12 +601,23 @@ def test_live_browser_quality_gates(tmp_path, gates):
 GOLDEN_330 = __import__('pathlib').Path(__file__).parent / 'data' / 'scan_default_golden_330.json'
 
 
+def _same_field(a: str, b: str) -> bool:
+    """Equal text, or two floats equal to 1e-9 relative: the 3.3.0 golden was written with numpy 1.26, and other
+    numpy/scipy builds (numpy 2.x, scipy 1.17) round spectral scores differently in the last bit."""
+    if a == b:
+        return True
+    try:
+        x, y = float(a), float(b)
+    except ValueError:
+        return False
+    return math.isclose(x, y, rel_tol=1e-9, abs_tol=1e-12)
+
+
 @pytest.mark.parametrize('explicit', [False, True], ids=['no_policy', 'explicit_defaults'])
 def test_default_policy_tables_equal_330(tmp_path, explicit):
-    """A default-policy scan of the real-tool fixtures gives 3.3.0's tables, row for row, and its read policy,
-    whether the new keys are absent or given at their defaults (as FiberBrowser sends them)."""
+    """A default-policy scan of the real-tool fixtures gives 3.3.0's tables, row for row and field for field, and
+    its read policy, whether the new keys are absent or given at their defaults (as FiberBrowser sends them)."""
     import gzip
-    import hashlib
     import io
     from contextlib import redirect_stdout
     from pathlib import Path
@@ -625,9 +637,16 @@ def test_default_policy_tables_equal_330(tmp_path, explicit):
                                                                             else [])) == 0
         manifest = json.loads((d / 'manifest.json').read_text())
         assert manifest['read_policy'] == golden[name]['read_policy']
-        tables = {str(p.relative_to(d)): hashlib.sha256(gzip.decompress(p.read_bytes())).hexdigest()
+        tables = {str(p.relative_to(d)): gzip.decompress(p.read_bytes()).decode().splitlines()
                   for p in sorted(d.rglob('*.tsv.bgz')) if 'work' not in p.parts}
-        assert tables == golden[name]['tables'], name
+        assert set(tables) == set(golden[name]['tables']), name
+        for table, want in golden[name]['tables'].items():
+            got = tables[table]
+            assert len(got) == len(want), (name, table)
+            for i, (g, w) in enumerate(zip(got, want)):
+                gf, wf = g.split('\t'), w.split('\t')
+                assert len(gf) == len(wf) and all(_same_field(a, b) for a, b in zip(gf, wf)), \
+                    (name, table, i, g, w)
 
 
 # ------------------------------------------------------------------ audit round 1
