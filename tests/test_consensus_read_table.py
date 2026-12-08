@@ -340,18 +340,24 @@ def test_nfr_states_without_any_joined_read_fail(deep, crossfit_run, tmp_path):
 def test_window_memory_does_not_grow_with_window_count(tmp_path):
     """Peak traced Python allocation of an in-process batch (one window at a time, read tables on) is set by the
     largest window, not by how many windows the BED has; the merged tables stream one window at a time."""
-    bam = make_windows_bam(tmp_path/'in.bam', n_windows=8, reads=30, seed=9)
-    peaks = {}
-    for n in (2, 8):
-        bed = tmp_path/f'w{n}.bed'
-        bed.write_text(''.join(f'chr1\t{1100+2000*w}\t{1700+2000*w}\tw{w+1}\n' for w in range(n)))
-        tracemalloc.start()
-        with redirect_stdout(io.StringIO()):
-            main(['--bam', str(bam), '--bed', str(bed), '--no-bam', '--cores', '1', '--window-jobs', '1', '--read-table',
-                  '--output', str(tmp_path/f'out{n}')])
-        peaks[n] = tracemalloc.get_traced_memory()[1]
-        tracemalloc.stop()
-    assert peaks[8] < 1.35*peaks[2], peaks
+    # Two independent repetitions (different reads, so no cache carries over), each the 2- then 8-window pair; the
+    # peak per window count is the smaller of the two. A one-off, process-wide allocation can land in any traced
+    # run: CPython's interned-string table (pathlib interns every path part) doubles in a single ~10 MB allocation
+    # when the suite's interned count crosses a power of two. That happens at most once across the four runs.
+    runs = {2: [], 8: []}
+    for rep, seed in enumerate((9, 10)):
+        bam = make_windows_bam(tmp_path/f'in{rep}.bam', n_windows=8, reads=30, seed=seed)
+        for n in (2, 8):
+            bed = tmp_path/f'w{n}.bed'
+            bed.write_text(''.join(f'chr1\t{1100+2000*w}\t{1700+2000*w}\tw{w+1}\n' for w in range(n)))
+            tracemalloc.start()
+            with redirect_stdout(io.StringIO()):
+                main(['--bam', str(bam), '--bed', str(bed), '--no-bam', '--cores', '1', '--window-jobs', '1', '--read-table',
+                      '--output', str(tmp_path/f'out{rep}_{n}')])
+            runs[n].append(tracemalloc.get_traced_memory()[1])
+            tracemalloc.stop()
+    peaks = {n: min(v) for n, v in runs.items()}
+    assert peaks[8] < 1.35*peaks[2], runs
 
 
 def test_max_memory_gb_lowers_window_concurrency(monkeypatch):
