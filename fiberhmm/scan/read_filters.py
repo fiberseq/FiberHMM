@@ -959,18 +959,8 @@ def needs_normalizing(read) -> bool:
         value = str(read.get_tag(tag))
         names = [p.partition(':')[0] for p in value.split(';')[1:]]
         heads = [n[:_strand_index(n)] if _strand_index(n) > 0 else n for n in names]
-        return len(heads) == len(set(heads)) and (not check_spec or ma_tag_is_spec(value)) \
-            and not _empty_call_sections(value)
+        return len(heads) == len(set(heads)) and (not check_spec or ma_tag_is_spec(value))
     return not (plain('MA', True) and plain('Ma', False))
-
-
-def _empty_call_sections(ma: str) -> bool:
-    """Whether a spec MA holds nuc/msp/tf sections but no call in any (FiberBrowser then reads the legacy tags,
-    while an MA decoder would read the empty groups)."""
-    if not ma_tag_is_spec(ma) or _ma_has_call_group(ma):
-        return False
-    return any(p.partition(':')[0][:max(_strand_index(p.partition(':')[0]), 0)] in _CALL_GROUPS
-               for p in ma.split(';')[1:] if p)
 
 
 def normalize_annotations(read) -> None:
@@ -982,14 +972,6 @@ def normalize_annotations(read) -> None:
     for tags in (('MA', 'AQ', 'AN'), ('Ma', 'Aq', 'An')):
         if read.has_tag(tags[0]):
             _drop_incompatible_sections(read, tags)
-            value = str(read.get_tag(tags[0]))
-            if _empty_call_sections(value):
-                # An MA whose call groups are all empty: the read track reads the legacy calls (its rows, its Min
-                # footprints count), so the empty sections go and every decoder falls back to them too.
-                pieces = value.split(';')
-                kept = [p for p in pieces[1:] if p and p.partition(':')[0][:max(_strand_index(p.partition(':')[0]), 0)]
-                        not in _CALL_GROUPS]
-                replace_read_tags(read, {tags[0]: (';'.join([pieces[0], *kept]), 'Z')})
 
 
 def _byte_list(value) -> list:

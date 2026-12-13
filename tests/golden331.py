@@ -285,7 +285,88 @@ def _capture(tmp, explicit_filters):
     return result
 
 
+#: Read-policy keys FiberHMM had before 3.3.1's filters (scan admission): alone or together they keep 3.3.1's scan
+#: IDs and outputs in 3.3.2. Each policy below changes which edge records a scan reads.
+LEGACY_KEY_POLICIES = {
+    'min_mapq': {'min_mapq': 20},
+    'duplicates': {'duplicates': 'include'},
+    'secondary': {'secondary': 'include'},
+    'supplementary': {'supplementary': 'exclude'},
+    'chimeras': {'chimeras': 'include'},
+    'all': {'min_mapq': 20, 'duplicates': 'include', 'secondary': 'include', 'supplementary': 'exclude'},
+}
+
+
+def write_legacy_key_bam(locus, folder):
+    """The first edge file (duplicate, QC-fail, soft-clipped supplementary, reverse legacy record) plus a MAPQ-5
+    record and a secondary record: one record for each pre-3.3.1 key to admit or drop."""
+    import pysam
+    folder = Path(folder)
+    edge, _edge_ma = write_edge_bams(locus, folder)
+    with pysam.AlignmentFile(edge[0]) as bam:
+        h = bam.header
+        recs = list(bam.fetch(until_eof=True))
+    plain = [r for r in recs if not (r.is_duplicate or r.is_qcfail or r.is_supplementary or r.is_reverse)]
+    low = pysam.AlignedSegment.fromstring(plain[6].to_string(), h)
+    low.query_name, low.mapping_quality = 'm9/9101/ccs', 5
+    sec = pysam.AlignedSegment.fromstring(plain[7].to_string(), h)
+    sec.query_name, sec.flag = 'm9/9102/ccs', 0x100
+    out = folder / 'legacy_keys.bam'
+    with pysam.AlignmentFile(str(out), 'wb', header=h) as f:
+        for r in sorted(recs + [low, sec], key=lambda r: (r.reference_start, r.query_name)):
+            f.write(r)
+    pysam.index(str(out))
+    return str(out)
+
+
+def capture_legacy_keys(tmp) -> dict:
+    """Scans (fp, peaks, nuc, annotation on) of the legacy-key edge input under each of ``LEGACY_KEY_POLICIES``,
+    and a ``fiberhmm-scan`` CLI run of a real-tool fixture under all of them together."""
+    import fiberhmm.nuc.calibration as nuc_calibration
+    pinned, nuc_calibration._version = nuc_calibration._version, lambda: '<version>'
+    try:
+        from fiberhmm.scan import plan, run_units
+        from fiberhmm.scan.cli import main
+        from fiberhmm.scan.testing import write_daf_locus_bam
+        tmp = Path(tmp)
+        tmp.mkdir(parents=True, exist_ok=True)
+        roots = _roots(tmp)
+        locus = write_daf_locus_bam(tmp / 'locus.bam')
+        bam = write_legacy_key_bam(locus, tmp)
+        units = plan({'chr1': 6000}, genome=True, unit_bp=2000, stride_bp=2000)
+        result = {}
+        for name, filters in LEGACY_KEY_POLICIES.items():
+            d = tmp / f'scan_{name}'
+            run_units([{'dataset_id': 'x', 'paths': [bam]}], units, modules=['fp', 'peaks', 'nuc'], out=d,
+                      annotate=True, read_policy={'filters': dict(filters)}, cores=1)
+            result[name] = scan_dir(d, roots, generated_input=True)
+        params = tmp / 'p.json'
+        params.write_text(json.dumps({'read_policy': {'filters': LEGACY_KEY_POLICIES['all']}}))
+        d = tmp / 'cli_all'
+        with redirect_stdout(io.StringIO()):
+            assert main(['--bam', str(REAL['fh321_ft13']), '--genome', '--modules', 'fp,nfr,peaks,nuc',
+                         '--chemistry', 'hia5-pacbio', '--cores', '2', '-o', str(d), '--parameters', str(params)]) == 0
+        result['cli_all'] = scan_dir(d, roots)
+        return result
+    finally:
+        nuc_calibration._version = pinned
+
+
 if __name__ == '__main__':
+    import sys
+    if len(sys.argv) > 1 and sys.argv[1] == 'legacy-keys':
+        import tempfile
+        target = HERE / 'data' / 'scan_legacy_keys_golden_331.json'
+        with tempfile.TemporaryDirectory() as t:
+            got = capture_legacy_keys(Path(t) / 'g')
+        import numpy
+        import pysam
+        got['_about'] = ('FiberHMM 3.3.1 (56eb567c) outputs under the pre-3.3.1 read-policy keys alone (min_mapq, '
+                         'duplicates, secondary, supplementary, chimeras) from tests/golden331.capture_legacy_keys. '
+                         'Versions and absolute paths masked.')
+        got['_env'] = dict(numpy=numpy.__version__, pysam=pysam.__version__)
+        target.write_text(json.dumps(got, sort_keys=True, indent=0))
+        sys.exit(0)
     import sys
     import tempfile
     target = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE / 'data' / 'scan_default_golden_331.json'

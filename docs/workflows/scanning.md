@@ -254,7 +254,12 @@ their defaults they are left out of the manifest's read policy, so a default
 scan keeps the scan ID of FiberHMM 3.3.0; any other value is part of the scan
 ID, and `--continue` refuses a scan made with other filters. FiberHMM never
 filters by default: with no read policy, or with every key at its default, a
-scan and the consensus loaders give exactly what FiberHMM 3.3.1 gave.
+scan and the consensus loaders give exactly what FiberHMM 3.3.1 gave. The
+same holds for the admission keys FiberHMM had before these filters
+(`min_mapq`, `duplicates`, `secondary`, `supplementary`, `chimeras`): alone,
+they keep 3.3.1's scan IDs and outputs. A scan with one of the filters above
+off its default gets a new scan ID in 3.3.2, because the rules below change
+what some filtered records give.
 
 Under any of these filters, FiberHMM 3.3.2 also:
 
@@ -263,8 +268,8 @@ Under any of these filters, FiberHMM 3.3.2 also:
   with another quality spec (which the read track ignores) is left out, with
   its `AQ` bytes and `AN` names. A record whose only calls sit in such
   sections has no usable call and is left out. An `MA` whose call groups are
-  all empty leaves every reader to the legacy calls (its empty sections are
-  left out), as the read track's rows and Min footprints count do;
+  all empty leaves `peaks` to the legacy calls, as the read track's rows and
+  Min footprints count do;
 - writes such a record to the annotated BAM as the modules read it: the
   unparsable `MA` gives way to a usable `Ma`, whose groups move into the
   written `MA` beside the scan's marks, and repeated sections with another

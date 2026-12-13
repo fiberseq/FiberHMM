@@ -441,8 +441,18 @@ def _annotated_name(ds, input_index: int, path: str) -> str:
     return f'{ds.ordinal:03d}_{input_index}_{I.safe_name(stem)}.scan.bam'
 
 
+def _normalizes(filters, path) -> bool:
+    """Whether the modules read ``path``'s records through an active record gate (``RecordGate.normalize``): a
+    3.3.1-or-later read-track filter is on. The admission keys alone (min_mapq, duplicates, ...) and the consensus-only
+    keys leave records as they are, so the annotated BAM is written as 3.3.1 wrote it."""
+    from .reads import filters_active, record_gate
+    if not filters_active(filters or {}):
+        return False
+    gate = record_gate(filters or {}, [path])
+    return gate is not None and gate.active
+
+
 def _open_annotated(out: Path, manifest, datasets, mods, decls, command):
-    from .reads import filters_active
     import pysam
     from fiberhmm.io.bam_header import append_coord_marker, append_ma_types, append_pg_record
     from fiberhmm.io.scan_ma import scan_contract_line, with_scan_contracts
@@ -483,7 +493,7 @@ def _open_annotated(out: Path, manifest, datasets, mods, decls, command):
             handles[(ds.dataset_id, i)] = dict(src=src, dest=dest, tmp=tmp, final=target_dir / name, dataset=ds,
                                                owned={g.group: g.spec for _n, m, s in mods for g in m.active_ma_groups(s)},
                                                input_index=i, source=path, written=0, marked=0, skipped=0,
-                                               filtered=filters_active(manifest['read_policy'].get('filters')))
+                                               filtered=_normalizes(manifest['read_policy'].get('filters'), path))
     return handles
 
 

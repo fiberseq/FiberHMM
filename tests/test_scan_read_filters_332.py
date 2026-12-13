@@ -665,12 +665,22 @@ def test_population_keeps_distinct_records_of_one_key(tmp_path):
         assert len(list(_record_iter(bam, regions, keep=lambda r: True))) == 2
 
 
-def test_min_mapq_alone_gives_no_data_not_an_abort(tmp_path, edge):
+def test_min_mapq_alone_keeps_the_331_error(tmp_path, edge):
+    """min_mapq is an admission key FiberHMM had before 3.3.1: alone it reads records as 3.3.1 did, so a dataset it
+    empties stops the scan as in 3.3.1 (no-data calibration belongs to the 3.3.1-or-later filters)."""
+    from fiberhmm.scan import plan, run_units
+    units = plan({'chr1': 6000}, genome=True, unit_bp=2000, stride_bp=2000)
+    with pytest.raises(ValueError, match='no records passing'):
+        run_units([{'dataset_id': 'x', 'paths': [edge['first']]}], units, modules=['peaks', 'nuc'],
+                  out=tmp_path / 'scan', annotate=False, read_policy={'filters': {'min_mapq': 70}}, cores=1)
+
+
+def test_a_new_filter_beside_min_mapq_gives_no_data(tmp_path, edge):
     from fiberhmm.scan import plan, run_units
     units = plan({'chr1': 6000}, genome=True, unit_bp=2000, stride_bp=2000)
     out = tmp_path / 'scan'
     run_units([{'dataset_id': 'x', 'paths': [edge['first']]}], units, modules=['peaks', 'nuc'], out=out,
-              annotate=False, read_policy={'filters': {'min_mapq': 70}}, cores=1)
+              annotate=False, read_policy={'filters': {'min_mapq': 70, 'min_footprints': 1}}, cores=1)
     assert 'x' in json.loads((out / 'nuc' / 'extra' / 'calibration.json').read_text())['no_data']
 
 
@@ -717,9 +727,18 @@ def test_filters_active_and_read_rules():
     from fiberhmm.scan.runner import read_rules
     assert not filters_active(resolve_read_policy({})['filters'])
     assert not filters_active(resolve_read_policy({'filters': {'consensus_duplicates': 'exclude'}})['filters'])
-    assert filters_active(resolve_read_policy({'filters': {'min_mapq': 30}})['filters'])
     assert read_rules(resolve_read_policy({})) is None
-    assert read_rules(resolve_read_policy({'filters': {'min_mapq': 30}})) == '3.3.2'
+    # the admission keys FiberHMM had before 3.3.1, alone or together: 3.3.1's reading and scan ID
+    legacy = dict(min_mapq=30, duplicates='include', secondary='include', supplementary='exclude', chimeras='include')
+    for key, value in [*legacy.items(), ('all', None)]:
+        policy = resolve_read_policy({'filters': legacy if key == 'all' else {key: value}})
+        assert not filters_active(policy['filters']) and read_rules(policy) is None, key
+    # a 3.3.1-or-later key: 3.3.2's rules (the consensus-only keys change the ID without reading records otherwise)
+    for new in ({'min_footprints': 1}, {'qcfail': 'exclude'}, {'min_fp_quality': 10}, dict(legacy, min_footprints=1)):
+        policy = resolve_read_policy({'filters': new})
+        assert filters_active(policy['filters']) and read_rules(policy) == '3.3.2', new
+    policy = resolve_read_policy({'filters': {'consensus_nonspanning': 'exclude'}})
+    assert not filters_active(policy['filters']) and read_rules(policy) == '3.3.2'
 
 
 def test_unfiltered_annotation_is_331s(tmp_path):
@@ -1401,15 +1420,120 @@ def test_signal_intent_follows_the_input_not_a_shared_path(tmp_path):
     assert ids == ['b', 'a']
 
 
-def test_an_ma_without_calls_leaves_every_reader_to_the_legacy_calls(tmp_path):
-    """Codex E6 (A-H8): MA nuc.Q: (empty) beside two legacy calls. The read track counts and draws the legacy
-    calls; under filters the empty sections go, so the nfr decoder reads them too."""
-    from fiberhmm.scan.modules.nfr import nucleosome_runs
+def test_an_ma_without_calls_is_read_as_it_is(tmp_path):
+    """Codex E7 (reverting E6's rewrite): MA nuc.Q: (empty) beside two legacy calls. Normalizing leaves the record
+    alone, as 3.3.1's decoders read it; the read track's legacy count and the gate's verdicts stand."""
+    from fiberhmm.scan.read_filters import needs_normalizing
     path = _bam(tmp_path / 'e.bam', [('r', 0, '1000M', 100, {'MA': '1000;nuc.Q:;cpg+:', 'ns': [100, 500],
                                                              'nl': [147, 147]})])
     read = _records(path)['r']
-    assert nucleosome_runs(read) == []                                     # 3.3.1's reading, unfiltered
+    before = read.to_string()
     gate = record_gate({'min_footprints': 2}, [path])
-    assert gate.keeps(read)
+    assert not needs_normalizing(read) and gate.keeps(read)
     gate.normalize(read)
-    assert read.get_tag('MA') == '1000;cpg+:' and nucleosome_runs(read) == [(100, 147), (500, 147)]
+    assert read.to_string() == before
+
+
+def test_an_empty_ma_beside_legacy_calls_loads_as_in_331(tmp_path):
+    """Codex E7 item 1: the Hia5 FIRE fixture's record with MA 8000;nuc.Q: and two legacy nucleosomes. 3.3.1 loads
+    one molecule under min_footprints 2; 8468b4fa's empty-MA rewrite raised the legacy-frame error."""
+    from golden331 import REAL
+    from fiberhmm.inference.consensus.bam import load_bam_payload
+    out = str(tmp_path / 'h.bam')
+    with pysam.AlignmentFile(str(REAL['fh321_ft13'])) as b:
+        header, r = b.header, next(b.fetch(until_eof=True))
+    for tag in ('ns', 'nl', 'nq', 'as', 'al', 'Ma', 'Aq', 'MA', 'AQ', 'AN'):
+        r.set_tag(tag, None)
+    r.set_tag('MA', '8000;nuc.Q:')
+    r.set_tag('ns', array.array('I', [296, 1201]))
+    r.set_tag('nl', array.array('I', [150, 160]))
+    with pysam.AlignmentFile(out, 'wb', header=header) as f:
+        f.write(r)
+    pysam.index(out)
+    ds = [dict(dataset_id='x', paths=[out])]
+    region = dict(chrom='chrT', start=0, end=8000)
+
+    def units(payload):
+        return sum(len(s.get('evidence_units', {}).get('units', s.get('units', [])) or []) for s in payload['strata'])
+    assert units(load_bam_payload(ds, region)) == 1
+    assert units(load_bam_payload(ds, region, record_gate=record_gate({'min_footprints': 2}, [out]))) == 1
+
+
+def test_an_empty_ma_keeps_the_reverse_records_frame(tmp_path):
+    """Codex E7 item 2: reverse 200S800M, stripped header, MA 1000;nuc.Q:;cpg+: and two legacy nucleosomes. The
+    gate counts both (min_footprints 2 keeps the record), and an nq floor that keeps one call leaves it non-empty."""
+    from test_scan_read_filters import HEADER
+    stripped = {k: v for k, v in HEADER.items() if k in ('HD', 'SQ')}
+    tags = {'MA': '1000;nuc.Q:;cpg+:', 'ns': [10, 400], 'nl': [147, 147]}
+    path = _bam(tmp_path / 'r.bam', [('r', 16, '200S800M', 100, tags),
+                                     ('q', 16, '200S800M', 100, dict(tags, nq=[200, 20]))], header=stripped)
+    recs = _records(path)
+    assert record_gate({'min_footprints': 2}, [path]).keeps(recs['r'])
+    gate = record_gate({'min_fp_quality': 100}, [path])
+    assert gate.keeps(recs['q']) and not gate.quality_emptied(recs['q'])
+
+
+def test_annotation_rewrites_records_only_under_a_new_filter(tmp_path, edge):
+    """Codex E7 item 4: min_mapq alone has no record gate, so the annotated BAM keeps 3.3.1's tags (a repeated nuc
+    section stays); a 3.3.1-or-later filter normalizes the record as the modules read it."""
+    from fiberhmm.scan import plan, run_units
+    from fiberhmm.scan.finalize import _normalizes
+    with pysam.AlignmentFile(edge['first']) as bam:
+        header = bam.header
+        recs = list(bam.fetch(until_eof=True))
+    plain = next(r for r in recs if not (r.is_duplicate or r.is_qcfail or r.is_supplementary or r.is_reverse))
+    rep = pysam.AlignedSegment.fromstring(plain.to_string(), header)
+    rep.query_name = 'm9/9201/ccs'
+    n = rep.query_length
+    rep.set_tag('MA', f'{n};nuc.Q:101-147,501-147;nuc.QQ:301-147')
+    rep.set_tag('AQ', array.array('B', [200, 200, 200, 200]))
+    path = str(tmp_path / 'rep.bam')
+    with pysam.AlignmentFile(path, 'wb', header=header) as out:
+        for r in sorted(recs + [rep], key=lambda r: (r.reference_start, r.query_name)):
+            out.write(r)
+    pysam.index(path)
+    assert not _normalizes({'min_mapq': 1}, path) and _normalizes({'min_footprints': 1}, path)
+    assert not _normalizes({'consensus_duplicates': 'exclude', 'duplicates': 'exclude'}, path)
+    units = plan({'chr1': 6000}, genome=True, unit_bp=2000, stride_bp=2000)
+
+    def annotated(filters):
+        out = tmp_path / ('scan_' + '_'.join(sorted(filters)))
+        run_units([{'dataset_id': 'x', 'paths': [path]}], units, modules=['fp', 'nuc'], out=out, annotate=True,
+                  read_policy={'filters': filters}, cores=1)
+        bam_path = next((out / 'annotated').glob('*.bam'))
+        with pysam.AlignmentFile(str(bam_path)) as bam:
+            return next(str(r.get_tag('MA')) for r in bam.fetch(until_eof=True) if r.query_name == 'm9/9201/ccs')
+    assert 'nuc.QQ:301-147' in annotated({'min_mapq': 1})
+    assert 'nuc.QQ' not in annotated({'min_mapq': 1, 'min_footprints': 1})
+
+
+GOLDEN_LEGACY_KEYS = Path(__file__).parent / 'data' / 'scan_legacy_keys_golden_331.json'
+
+
+def test_pre_331_keys_equal_331(tmp_path):
+    """The read-policy keys FiberHMM had before 3.3.1's filters (min_mapq, duplicates, secondary, supplementary,
+    chimeras), alone and together, give what 3.3.1 gave: scan keys and read policy exactly (no read-rules
+    revision), manifests, calibration records, tables and annotated BAMs (tests/golden331.capture_legacy_keys, the
+    golden written with 3.3.1's code at 56eb567c). Only the 3.3.1-or-later filter keys change scan IDs."""
+    from golden331 import capture_legacy_keys
+    from test_scan_read_filters import _located, _same_value, _without_digests
+    import numpy
+    golden = json.loads(GOLDEN_LEGACY_KEYS.read_text())
+    got = capture_legacy_keys(tmp_path / 'g')
+    exact = numpy.__version__ in golden['_env']['numpy'] and pysam.__version__ in golden['_env']['pysam']
+    names = [k for k in golden if not k.startswith('_')]
+    assert sorted(names) == sorted(got)
+    for name in names:
+        g, w = got[name], golden[name]
+        assert 'read_rules' not in g['manifest'] and 'read_rules' not in g['scan_key'], name
+        assert g['scan_key']['base'] == w['scan_key']['base'], name
+        assert g['manifest']['read_policy'] == w['manifest']['read_policy'], name
+        assert g['annotated'] == w['annotated'] if name != 'cli_all' else \
+            _located(g['annotated']) == _located(w['annotated']), name
+        g, w = _located(g), _located(w)
+        if exact:
+            assert g == w, name
+            continue
+        assert _same_value(g['tables'], w['tables'], name) is None
+        assert _same_value(g['calibration'], w['calibration'], name) is None
+        assert _same_value(_without_digests(g['manifest']), _without_digests(w['manifest']), name) is None

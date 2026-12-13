@@ -97,12 +97,14 @@ def record_gate(filters: Mapping, paths: Sequence[str] = ()):
 
 
 def filters_active(filters: Mapping) -> bool:
-    """Whether a read policy's filters read records differently from the defaults: any filter other than
-    ``consensus_duplicates`` (which acts in the consensus loaders only) off its default. FiberHMM 3.3.2's filtered-only
-    behaviour (no-data calibration, filtering before deduplication, haplotypes, cache identity) keys on this."""
+    """Whether a read policy's read-track filters (3.3.1's keys and later) read records differently from the
+    defaults: any of them other than the consensus-only keys off its default. FiberHMM 3.3.2's filtered-only
+    behaviour (no-data calibration, filtering before deduplication, haplotypes, annotation) keys on this. The
+    admission keys FiberHMM had before 3.3.1 (min_mapq, duplicates, secondary, supplementary, chimeras) do not
+    count: alone they read records as 3.3.1 did, with 3.3.1's scan IDs."""
     filters = filters or {}
-    from .read_filters import CONSENSUS_ONLY
-    return any(filters.get(k, v) != v for k, v in DEFAULT_READ_POLICY['filters'].items() if k not in CONSENSUS_ONLY)
+    from .read_filters import CONSENSUS_ONLY, FILTER_DEFAULTS
+    return any(filters.get(k, v) != v for k, v in FILTER_DEFAULTS.items() if k not in CONSENSUS_ONLY)
 
 
 def passes(read, filters: Mapping) -> bool:

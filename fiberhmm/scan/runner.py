@@ -307,12 +307,12 @@ READ_RULES = '3.3.2'
 
 
 def read_rules(policy: Mapping[str, Any]):
-    """``READ_RULES`` for a policy with any filter off its default (3.3.1's admission keys too: min_mapq alone now
-    gives no-data calibration and filters before deduplicating), else None."""
+    """``READ_RULES`` for a policy with a 3.3.1-or-later filter key off its default (the consensus-only keys too),
+    else None. The admission keys FiberHMM had before 3.3.1 (min_mapq, duplicates, secondary, supplementary,
+    chimeras) read records as 3.3.1 did, so alone they keep 3.3.1's scan IDs."""
     from .read_filters import FILTER_DEFAULTS
-    from .reads import filters_active
     filters = (policy or {}).get('filters') or {}
-    return READ_RULES if filters_active(filters) or any(k in filters for k in FILTER_DEFAULTS) else None
+    return READ_RULES if any(filters.get(k, v) != v for k, v in FILTER_DEFAULTS.items()) else None
 
 
 def base_key(contigs_sha: str, resolved, policy: Mapping[str, Any]) -> str:
