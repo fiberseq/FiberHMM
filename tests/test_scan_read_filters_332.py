@@ -890,3 +890,71 @@ def test_filtered_annotation_leaves_an_unrewritable_ma_alone(tmp_path):
     before = read.to_string()
     assert _annotate_read(read, None, {'nfr': ''}, filtered=True) == 0
     assert read.to_string() == before
+
+
+# ------------------------------------------------------------------ Codex E3 follow-ups
+def test_lowercase_ma_is_read_normalised_by_the_call_rule(tmp_path):
+    path = _bam(tmp_path / 'l.bam', [('r', 0, '1000M', 100, {'Ma': '1000;nuc.Q:;nuc.QQ:401-200', 'Aq': [190, 200]})])
+    assert not record_gate({'uncalled': 'exclude'}, [path]).keeps(_records(path)['r'])
+
+
+def test_peaks_terminal_gaps_setting_decides_its_rows(tmp_path):
+    """With terminal gaps shown, a gated nucleosome leaves the two terminal gaps: peaks keeps the row (the gate's
+    whole-row check uses the read track's default and is not applied to peaks' own tiling)."""
+    from fiberhmm.scan.peaks_reads import compact_rows
+    path = _bam(tmp_path / 't.bam', [('r', 0, '1000M', 100, {'MA': '1000;nuc.Q:401-200', 'AQ': [20]})])
+    gate = record_gate(NQ100, [path])
+    with pysam.AlignmentFile(path) as bam:
+        rows = compact_rows(bam, 'chrT', 0, 20_000, row_rule='records', record_gate=gate, hide_terminal_gaps=False)
+    assert [r['intervals'] for r in rows] == [[[100, 500, -400], [700, 1100, -400]]]
+
+
+def test_fire_verdict_follows_msp_and_fire_calls(tmp_path, monkeypatch):
+    from fiberhmm.scan import read_filters as RF
+    recs = _records(_bam(tmp_path / 'c.bam', [
+        ('fire', 0, '1000M', 100, {'MA': '1000;nuc.Q:401-200;fire.Q:101-100', 'AQ': [200, 5]}),
+        ('empty', 0, '1000M', 100, {'MA': '1000;nuc.Q:401-200;msp.Q:', 'AQ': [200]})]))
+    assert RF._has_msp_calls(recs['fire']) and not RF._has_msp_calls(recs['empty'])
+
+
+def test_population_loaders_name_each_records_file(tmp_path, edge):
+    from fiberhmm.nuc.thinning import load_population
+    seen = set()
+
+    def read_filter(r):
+        seen.add(read_filter.current_path)
+        return True
+    load_population([edge['first']], n_population=2, regions=[('chr1', 0, 6000)], read_filter=read_filter,
+                    fiber_reads=False, filter_before_dedup=True)
+    assert seen == {edge['first']}
+
+
+def test_annotation_keeps_unsigned_wide_quality(tmp_path):
+    from fiberhmm.io.scan_ma import replace_scan_groups
+    read = _records(_bam(tmp_path / 'u.bam', [('r', 0, '1000M', 100, {'MA': '1000;tf.Q:101-20'})]))['r']
+    read.set_tag('AQ', array.array('I', [2147483648]))
+    replace_scan_groups(read, {'nfr': ('', [(400, 100, [], 'x')])})
+    assert list(read.get_tag('AQ')) == [2147483648]
+
+
+def test_truncated_nq_footprints_leave_holes_under_the_gate(tmp_path):
+    """FiberBrowser applies the nq gate once a read has qualities: a footprint past them is dropped too."""
+    from fiberhmm.scan.peaks_reads import compact_rows
+    path = _bam(tmp_path / 'q.bam', [('r', 0, '1000M', 100, {'ns': [100, 400], 'nl': [200, 200], 'nq': [200]})])
+    gate = record_gate(NQ100, [path])
+    with pysam.AlignmentFile(path) as bam:
+        rows = compact_rows(bam, 'chrT', 0, 20_000, row_rule='records', record_gate=gate)
+    assert [r['intervals'] for r in rows] == [[[200, 400, 200], [400, 500, -100]]]
+
+
+def test_haplotypes_skip_duplicates_the_consensus_loaders_left_out(tmp_path):
+    from types import SimpleNamespace
+    from fiberhmm.assoc.scanio import MoleculeIndex, haplotypes_from_bams
+    path = _bam(tmp_path / 'h.bam', [('x', 0, '1000M', 100, {'HP': 1, 'MA': '1000;nuc.:101-147'}),
+                                     ('x', 0x400, '1000M', 300, {'HP': 2, 'MA': '1000;nuc.:101-147'})])
+    mi = MoleculeIndex()
+    mi.add('mol', 'x', 'x')
+    policy = resolve_read_policy({'filters': {'consensus_duplicates': 'exclude'}})
+    scan = SimpleNamespace(path=tmp_path, manifest=dict(read_policy=policy, outputs={},
+                                                        datasets=[dict(dataset_id='x', files=[dict(path=path)])]))
+    assert haplotypes_from_bams(scan, mi)[0] == 1

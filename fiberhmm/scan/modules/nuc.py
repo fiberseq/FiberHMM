@@ -400,7 +400,9 @@ class NucModule(ScanModuleBase):
             if not passes(r, filters):
                 return False
             if gate is not None:
-                gate.transform(r)        # the quality gates, before the calibration reads the record's calls
+                # the quality gates, before the calibration reads the record's calls (with the record's file, which
+                # the population loaders name: files sharing a header can differ in their FIRE verdict)
+                gate.transform(r, getattr(read_filter, 'current_path', None))
             return True
         scope = settings['calibration_scope']
         out = {'schema': CAL_SCHEMA, 'source': settings['calibration'], 'scope': scope, 'regions': {},
@@ -423,11 +425,7 @@ class NucModule(ScanModuleBase):
         # differs from its default. Only a module whose run_unit knows no_data takes it (a subclass with its own
         # run_unit, such as FiberBrowser's live nuc module, keeps 3.3.1's error).
         from fiberhmm.scan.reads import filters_active
-        from fiberhmm.scan.signal import input_metadata
-        # signal-BAM inputs filtered on their signal status (their own filters, materialized before the scan) too
-        filtered = filters_active(filters) or any(
-            any((m.get('signal_filters') or {}).values()) for d in inputs.datasets for p in d.paths
-            for m in input_metadata(p))
+        filtered = filters_active(filters)
         no_data_ok = filtered and mode == 'no_data' and type(self).run_unit is NucModule.run_unit
         for ds in inputs.datasets:
             progress.report('nuc', f'calibrating {ds.dataset_id} ({settings["calibration"]}, {scope} windows)')
@@ -996,6 +994,12 @@ class _RecordProbe:
         for bam in self.bams:
             if chrom not in bam.references:
                 continue
+            if self.read_filter is not None:
+                try:
+                    name = bam.filename
+                    self.read_filter.current_path = name.decode() if isinstance(name, bytes) else str(name)
+                except AttributeError:
+                    pass
             for r in bam.fetch(chrom, start, end):
                 from fiberhmm.inference.chimeras import is_marked_chimera
                 if is_marked_chimera(r):

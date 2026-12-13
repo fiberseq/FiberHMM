@@ -306,7 +306,8 @@ def replace_scan_groups(read, groups: Mapping[str, Tuple[str, Sequence[Tuple[int
         # bytes, as always; a record whose own AQ holds values a byte cannot (an S/I array) keeps a wide array
         # (3.3.1 raised OverflowError on it)
         wide = any(v > 255 or v < 0 for v in kept_aq)
-        read.set_tag('AQ', (array.array('H' if all(0 <= v <= 65535 for v in kept_aq) else 'i', kept_aq) if wide
+        read.set_tag('AQ', (array.array('H' if all(0 <= v <= 65535 for v in kept_aq) else
+                                        'I' if all(v >= 0 for v in kept_aq) else 'i', kept_aq) if wide
                             else array.array('B', kept_aq)) if kept_aq else None)
         if any(kept_names) or written:
             read.set_tag('AN', format_an_tag(kept_names), value_type='Z')

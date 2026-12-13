@@ -846,11 +846,20 @@ def _rewrite_ma(read, tags, gates, fire_file: bool, legacy, protect_msp: bool = 
 
 
 def _has_msp_calls(read) -> bool:
+    """Whether the record carries accessibility calls a FIRE verdict reads (MA/Ma msp or fire intervals, or as/al)."""
     try:
-        if read.has_tag('as'):
+        if read.has_tag('as') and len(read.get_tag('as')):
             return True
-        return any(read.has_tag(t) and ';msp' in str(read.get_tag(t)) for t in ('MA', 'Ma'))
-    except (KeyError, ValueError):
+        for tag in ('MA', 'Ma'):
+            if not read.has_tag(tag):
+                continue
+            for section in str(read.get_tag(tag)).split(';')[1:]:
+                head, _sep, body = section.partition(':')
+                cut = _strand_index(head)
+                if cut > 0 and head[:cut] in ('msp', 'fire') and body.strip(','):
+                    return True
+        return False
+    except (KeyError, ValueError, TypeError):
         return True
 
 
@@ -864,7 +873,8 @@ def _qual_array(values, read, tag):
         code = None
     values = [int(v) for v in values]
     if code is None or any(v < 0 for v in values) and code in ('B', 'H', 'I'):
-        code = 'B' if all(0 <= v <= 255 for v in values) else ('H' if all(0 <= v <= 65535 for v in values) else 'i')
+        code = 'B' if all(0 <= v <= 255 for v in values) else ('H' if all(0 <= v <= 65535 for v in values) else
+                                                              'I' if all(v >= 0 for v in values) else 'i')
     return array.array(code, values)
 
 
@@ -1014,7 +1024,9 @@ class RecordGate:
         self._headers[id(header)] = (header, ctx)
         return ctx
 
-    def keeps(self, read) -> bool:
+    def keeps(self, read, emptiness: bool = True) -> bool:
+        """Whether the read-track filters keep the record. ``emptiness=False``: leave the nq gate's whole-row removal
+        to the caller (peaks tiles with its own options, e.g. terminal gaps shown)."""
         if self.qcfail == 'exclude' and read.is_qcfail:
             from fiberhmm.inference.chimeras import is_marked_chimera
             if not is_marked_chimera(read):
@@ -1033,21 +1045,21 @@ class RecordGate:
                                                    min_fp_quality=self.min_fp_quality, legacy=ctx['legacy']):
             return False
         # a record whose row the nq gate takes away measures nothing for any reader (FiberBrowser draws no row)
-        return not self._emptied(read)
+        return not (emptiness and self._emptied(read))
 
     def _normalized_view(self, read):
         """``read``, or a normalized copy when ``normalize`` would change it (the caller's record is not changed)."""
         if not self.active:
             return read
         try:
-            ma = read.get_tag('MA') if read.has_tag('MA') else None
-            if ma is None:
-                return read
-            ma = str(ma)
-            names = [p.partition(':')[0] for p in ma.split(';')[1:]]
-            heads = [n[:_strand_index(n)] if _strand_index(n) > 0 else n for n in names]
-            repeated = len(heads) != len(set(heads))
-            if ma_tag_is_spec(ma) and not repeated:
+            def plain(tag, check_spec):
+                if not read.has_tag(tag):
+                    return True
+                value = str(read.get_tag(tag))
+                names = [p.partition(':')[0] for p in value.split(';')[1:]]
+                heads = [n[:_strand_index(n)] if _strand_index(n) > 0 else n for n in names]
+                return len(heads) == len(set(heads)) and (not check_spec or ma_tag_is_spec(value))
+            if plain('MA', True) and plain('Ma', False):
                 return read
             import pysam
             copy_ = pysam.AlignedSegment.fromstring(read.to_string(), read.header)

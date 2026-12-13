@@ -228,10 +228,11 @@ def build_intervals_from_footprints(footprints, ref_start, ref_end, region_start
     out = []
     # A layer quality gate on nq (FiberBrowser apply_quality_filters on the read's footprints): footprints below it
     # leave the tiling, and their span stays unmeasured (no gap tile bridges it). Only when every footprint has nq.
-    gated = nq_gate > 0 and all(fp[3] is not None for fp in fps)
+    # FiberBrowser applies the gate when the read has qualities: a footprint past them (a truncated nq) is dropped too.
+    gated = nq_gate > 0 and any(fp[3] is not None for fp in fps)
     for a, b, size, _i in walk_read_intervals([(fp[0], fp[1], fp[2]) for fp in fps], ref_start, ref_end,
                                               region_start, region_end, hide_terminal_gaps, call_extent=call_extent):
-        if gated and _i is not None and fps[_i][3] < nq_gate:
+        if gated and _i is not None and (fps[_i][3] is None or fps[_i][3] < nq_gate):
             continue
         out.append([int(a - region_start), int(b - region_start), int(size)])
     return out, False
@@ -851,8 +852,8 @@ def _record_tiles(read, lo, hi, *, legacy, group_frame, hide_terminal_gaps, term
     if terminal_filtered and not has_explicit:
         return None
     if not intervals:
-        if nq_gate > 0 and all_footprints and all(fp[3] is not None for fp in all_footprints) and \
-                any(fp[3] < nq_gate for fp in all_footprints):
+        if nq_gate > 0 and any(fp[3] is not None for fp in all_footprints) and \
+                any(fp[3] is None or fp[3] < nq_gate for fp in all_footprints):
             # The nq gate left nothing measured here: the view lies in the hole a gated footprint leaves (or the
             # gate removed the record's every tile, when FiberBrowser draws no row). A supplementary row's
             # explicit-evidence fallback must not turn that hole into one accessible tile.
@@ -937,7 +938,7 @@ def compact_rows(bam, chrom, region_start, region_end, *, legacy_frame_value=Non
         if record_gate is not None:
             # The scan read policy's 3.3.1 filters (fiberhmm.scan.read_filters): the read track's Min footprints,
             # signal and quality filters, as the browser's loader applies them to each record.
-            if not record_gate.keeps(read):
+            if not record_gate.keeps(read, emptiness=False):     # peaks' own tiling decides the nq gate's rows
                 continue
             # The MA the read track reads (an unusable MA gives way to the Ma beside it), as the gate counted it.
             record_gate.normalize(read)

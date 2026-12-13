@@ -185,6 +185,8 @@ def haplotypes_from_bams(scan, mi: MoleculeIndex, tag: str = 'HP', regions=None)
                         if active and r.query_name in wq and not (
                                 admitted(r) and (gate is None or gate.keeps(r))):
                             continue
+                        if gate is not None and gate.consensus_duplicates == 'exclude' and r.is_duplicate:
+                            continue          # the molecules come from the consensus loaders, which left it out
                         for i in wq.get(r.query_name, ()):
                             val[i].add(r.get_tag(tag) if r.has_tag(tag) else 0)
     out = np.zeros(mi.n, dtype=object)

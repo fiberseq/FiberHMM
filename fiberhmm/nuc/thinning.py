@@ -336,7 +336,16 @@ def load_population(bam_paths, params: NucParams = DEFAULT_PARAMS, n_population:
         return not (r.is_secondary or r.is_supplementary) and (read_filter is None or read_filter(r))
     names = set()
     settings = chem = None
+
+    def name_file(path):
+        # a read filter may need the record's file (fiberhmm-scan's FIRE-scored quality gates)
+        if read_filter is not None:
+            try:
+                read_filter.current_path = str(path)
+            except AttributeError:
+                pass
     for path in bam_paths:
+        name_file(path)
         with pysam.AlignmentFile(str(path), 'rb') as bam:
             if chem is None:
                 chem = DecodeContext(bam.header, params).chemistry
@@ -349,6 +358,7 @@ def load_population(bam_paths, params: NucParams = DEFAULT_PARAMS, n_population:
     keep = set(sorted(names, key=molecule_hash)[:n_population * 2])   # density filter trims later
     mols, frs = [], {}
     for path in bam_paths:
+        name_file(path)
         with pysam.AlignmentFile(str(path), 'rb') as bam:
             ctx = DecodeContext(bam.header, params)
             records = _record_iter(bam, regions, usable) if filter_before_dedup else \
