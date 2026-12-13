@@ -230,6 +230,16 @@ the records the browser shows (FiberBrowser sends them with every scan):
   the matching `MA` groups whose quality is below `min_value` before any
   module reads them (`fire` gates read FIRE scores, as FiberBrowser does).
   The annotated BAMs keep the source calls unchanged.
+- `qcfail` (`include` or `exclude`, default `include`; FiberHMM 3.3.2):
+  `exclude` drops plain QC-fail records (FLAG 0x200 without FiberHMM's
+  chimera mark), which FiberBrowser hides unless QC-fail reads are shown.
+  Marked chimeras follow `chimeras`.
+- `consensus_duplicates` (`include` or `exclude`, default `include`;
+  FiberHMM 3.3.2): `exclude` drops duplicate records (FLAG 0x400) in the
+  consensus loaders too (the evidence `fp` and `nfr` read, and
+  `load_bam_payload` with a `record_gate`), which admit them by default.
+  `peaks`, `nuc` and the callable territory follow `duplicates`, which
+  excludes them by default. It cannot be combined with `duplicates: include`.
 
 QC-fail and supplementary records are exempt from the first three. Every
 module (`fp`, `nfr`, `peaks`, `nuc`) and calibration reads through them. At

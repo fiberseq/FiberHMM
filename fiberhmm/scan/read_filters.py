@@ -7,7 +7,14 @@ same records. The scan read policy's ``filters`` carry them (``fiberhmm.scan.rea
   (FiberBrowser ``bam_tags.record_passes_call_rule`` and ``record_footprint_count``);
 * ``signal``: the signal predicates (``signal_evidence.record_keeps_signal``);
 * ``quality``: the layer quality gates (``read_quality_filters.apply_quality_filters``), which drop
-  intervals from a record's MA layers before any module reads them.
+  intervals from a record's MA layers before any module reads them;
+* ``qcfail`` (3.3.2, opt-in): ``'exclude'`` drops plain QC-fail records (FLAG 0x200 without a chimera mark), which
+  the read track hides (``bam_tags.record_passes_read_policy``); marked chimeras follow the ``chimeras`` key;
+* ``consensus_duplicates`` (3.3.2, opt-in): ``'exclude'`` drops duplicate records (FLAG 0x400) in the consensus
+  loaders too (fp and nfr's evidence, ``load_bam_payload``, the sampling scan), which admit them by default; the
+  other readers follow the ``duplicates`` key, which excludes them by default.
+
+Every key is absent at its default, so a default read policy, its scan key and its manifest are 3.3.1's.
 
 This module is a port: names and rules follow FiberBrowser's. It never imports FiberBrowser.
 """
@@ -21,7 +28,8 @@ import re
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 # ------------------------------------------------------------------ policy keys
-FILTER_DEFAULTS = {'min_footprints': 0, 'uncalled': 'include', 'min_fp_quality': 0, 'signal': {}, 'quality': []}
+FILTER_DEFAULTS = {'min_footprints': 0, 'uncalled': 'include', 'min_fp_quality': 0, 'signal': {}, 'quality': [],
+                   'qcfail': 'include', 'consensus_duplicates': 'include'}
 SIGNAL_KEYS = ('hideBackground', 'excludeUnscored', 'requireDetectable', 'requireStructure')
 
 
@@ -45,6 +53,11 @@ def normalize_filters(filters: Mapping) -> dict:
     if uncalled not in ('include', 'exclude'):
         raise ValueError("read_policy.filters.uncalled must be one of ('include', 'exclude')")
     out['uncalled'] = uncalled
+    for key in ('qcfail', 'consensus_duplicates'):
+        value = filters.get(key, 'include')
+        if value not in ('include', 'exclude'):
+            raise ValueError(f"read_policy.filters.{key} must be one of ('include', 'exclude')")
+        out[key] = value
     signal = filters.get('signal', {})
     if signal is None:
         signal = {}
@@ -869,6 +882,8 @@ class RecordGate:
         self.min_fp_quality = f['min_fp_quality']
         self.signal = f['signal']
         self.quality = f['quality']
+        self.qcfail = f['qcfail']
+        self.consensus_duplicates = f['consensus_duplicates']
         self.paths = [str(p) for p in paths]
         self.call_rule = self.min_footprints > 0 or self.uncalled == 'exclude' or self.min_fp_quality > 0
         self._headers: Dict[int, tuple] = {}
@@ -877,7 +892,7 @@ class RecordGate:
 
     @property
     def filters_records(self) -> bool:
-        return self.call_rule or bool(self.signal)
+        return self.call_rule or bool(self.signal) or self.qcfail == 'exclude' or self.consensus_duplicates == 'exclude'
 
     @property
     def transforms(self) -> bool:
@@ -896,6 +911,12 @@ class RecordGate:
         return ctx
 
     def keeps(self, read) -> bool:
+        if self.qcfail == 'exclude' and read.is_qcfail:
+            from fiberhmm.inference.chimeras import is_marked_chimera
+            if not is_marked_chimera(read):
+                return False
+        if self.consensus_duplicates == 'exclude' and read.is_duplicate:
+            return False
         ctx = self._context(read.header)
         if self.signal and not keeps_signal(read, self.signal, ctx['provenance']):
             return False

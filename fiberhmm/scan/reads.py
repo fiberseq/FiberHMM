@@ -17,14 +17,17 @@ DEFAULT_READ_POLICY = {
                 'unmapped': 'exclude', 'strand': 'both',
                 # FiberHMM 3.3.1: FiberBrowser's read-track filters (fiberhmm.scan.read_filters). At their defaults
                 # they leave the resolved policy, so a default policy (and its scan key) is 3.3.0's.
-                'min_footprints': 0, 'uncalled': 'include', 'min_fp_quality': 0, 'signal': {}, 'quality': []},
+                'min_footprints': 0, 'uncalled': 'include', 'min_fp_quality': 0, 'signal': {}, 'quality': [],
+                # FiberHMM 3.3.2, opt-in: plain QC-fail records out, and duplicates out of the consensus loaders too
+                'qcfail': 'include', 'consensus_duplicates': 'include'},
     'caps': {'max_discovery_molecules': 0, 'max_quantification_molecules': 0, 'sample_seed': 1},
     'callable_min_molecules': 5,
 }
 
 _FILTER_CHOICES = {'secondary': ('exclude', 'include'), 'supplementary': ('include', 'exclude'),
                    'duplicates': ('exclude', 'include'), 'chimeras': ('exclude', 'include'), 'unmapped': ('exclude',), 'strand': ('both',),
-                   'uncalled': ('include', 'exclude')}
+                   'uncalled': ('include', 'exclude'), 'qcfail': ('include', 'exclude'),
+                   'consensus_duplicates': ('include', 'exclude')}
 
 
 def resolve_read_policy(user: Optional[Mapping] = None) -> dict:
@@ -45,6 +48,9 @@ def resolve_read_policy(user: Optional[Mapping] = None) -> dict:
     for key, choices in _FILTER_CHOICES.items():
         if out['filters'][key] not in choices:
             raise ValueError(f'read_policy.filters.{key} must be one of {choices}')
+    if out['filters']['consensus_duplicates'] == 'exclude' and out['filters']['duplicates'] == 'include':
+        raise ValueError("read_policy.filters: consensus_duplicates 'exclude' contradicts duplicates 'include' (the "
+                         "consensus loaders would drop the duplicates every other reader keeps)")
     if int(out['filters']['min_mapq']) < 0 or out['callable_min_molecules'] < 1:
         raise ValueError('read_policy: min_mapq must be >= 0 and callable_min_molecules >= 1')
     for k in out['caps']:
@@ -106,7 +112,7 @@ def passes(read, filters: Mapping) -> bool:
     return gate is None or gate.keeps(read)
 
 
-_NEW_KEYS = ('min_footprints', 'uncalled', 'min_fp_quality', 'signal', 'quality')
+_NEW_KEYS = ('min_footprints', 'uncalled', 'min_fp_quality', 'signal', 'quality', 'qcfail', 'consensus_duplicates')
 _BY_ID: Dict[int, tuple] = {}
 
 
