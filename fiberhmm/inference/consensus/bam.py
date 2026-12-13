@@ -178,7 +178,7 @@ def load_bam_payload(datasets, region, options=None, progress=None, *, loader_sa
         # The read-policy filters the evidence was loaded under (only when there are any: unfiltered evidence keeps
         # 3.3.1's manifest). check_saved_evidence refuses to reuse it under other filters.
         receipt=record_gate.receipt()
-        for source in result['strata']: source['model_manifest']['read_filters']=receipt
+        for source in result['strata']: source['model_manifest']['read_filters']=deepcopy(receipt)
     return result
 
 
@@ -511,12 +511,16 @@ def _load_payload_once(state,request,options,progress):
                 # Under read-policy filters, (file, record SHA-256): identical records of two files are distinct
                 # evidence, and the file decides the transform the replay must repeat. Without filters, the record
                 # SHA-256 alone, as in 3.3.1 (default evidence is unchanged).
-                per_file=request.get('_record_gate') is not None
+                per_file=request.get('_record_gate') is not None and request['_record_gate'].active
                 def replay_key(index,sha):
                     return (int(index or 0) if per_file else 0,str(sha))
                 for read,unit in zip(representatives,units):
                     if replayed is not None and unit['unit_id'] in replayed:
                         changes,removed=replayed[unit['unit_id']]
+                        if changes is None:
+                            # an earlier tranche excluded this molecule's recall (its alignment is gone): again
+                            recall_excluded[id(unit)]=dict(removed)
+                            continue
                         unit.update(deepcopy(changes))
                         for key in removed:unit.pop(key,None)
                     else:
@@ -621,6 +625,11 @@ def _load_payload_once(state,request,options,progress):
                     for input_index,key in found:
                         for cached_file in ([alignment_cache.get(input_index,{})] if per_file else alignment_cache.values()):
                             cached_file.pop(key,None)
+                if replayed is not None:
+                    # A recall exclusion is a replay outcome too: cache it, so a later tranche that meets the molecule
+                    # again (its alignment already dropped) excludes it as this one did (3.3.1 stopped there).
+                    for receipt in recall_excluded.values():
+                        if receipt['unit_id'] in before_replay:replayed[receipt['unit_id']]=(None,dict(receipt))
                 units,diagnostics=_exclude_recall_failures(units,recall_excluded,ds.label,diagnostics)
                 if replayed is not None:
                     for unit in units:

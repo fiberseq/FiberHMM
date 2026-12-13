@@ -836,13 +836,27 @@ def _rewrite_ma(read, tags, gates, fire_file: bool, legacy, protect_msp: bool = 
         return
     updates = {ma_tag: (';'.join(new_pieces), 'Z')}
     if read.has_tag(aq_tag) or out_aq:
-        updates[aq_tag] = (array.array('B', out_aq), None) if out_aq else None
+        updates[aq_tag] = (_qual_array(out_aq, read, aq_tag), None) if out_aq else None
     if an is not None:
         flat = [k for keep in masks for k in keep]
         kept_names = [n for n, k in zip(an, flat) if k] + an[len(flat):]
         updates[an_tag] = (','.join(n or '.' for n in kept_names), 'Z') if any(kept_names) else None
     from fiberhmm.io.ma_tags import replace_read_tags
     replace_read_tags(read, updates)
+
+
+def _qual_array(values, read, tag):
+    """Quality values as the array the record stored them in (its typecode; bytes when it had none and they fit),
+    so a rewrite never fails on values a byte cannot hold."""
+    code = None
+    try:
+        code = getattr(read.get_tag(tag), 'typecode', None) if read.has_tag(tag) else None
+    except (KeyError, ValueError):
+        code = None
+    values = [int(v) for v in values]
+    if code is None or any(v < 0 for v in values) and code in ('B', 'H', 'I'):
+        code = 'B' if all(0 <= v <= 255 for v in values) else ('H' if all(0 <= v <= 65535 for v in values) else 'i')
+    return array.array(code, values)
 
 
 def _drop_incompatible_sections(read, tags) -> None:
@@ -886,7 +900,7 @@ def _drop_incompatible_sections(read, tags) -> None:
     out_aq.extend(aq[cursor:])
     updates = {ma_tag: (';'.join(new_pieces), 'Z')}
     if read.has_tag(aq_tag):
-        updates[aq_tag] = (array.array('B', out_aq), None) if out_aq else None
+        updates[aq_tag] = (_qual_array(out_aq, read, aq_tag), None) if out_aq else None
     if an is not None:
         out_an.extend(an[slot:])
         updates[an_tag] = (','.join(out_an), 'Z') if any(n not in ('', '.') for n in out_an) else None
@@ -928,7 +942,7 @@ def _filter_legacy_pair(read, start_tag, length_tag, score_tag, extra_tags, keep
         vals = [v for v, k in zip(value, keep) if k]
         return (array.array(code, vals), None)
     updates = {t: subset(t) for t in (start_tag, length_tag)}
-    updates[score_tag] = (array.array('B', [v for v, k in zip(scores, keep) if k]), None)
+    updates[score_tag] = (_qual_array([v for v, k in zip(scores, keep) if k], read, score_tag), None)
     for t in extra_tags:
         if read.has_tag(t) and len(_byte_list(read.get_tag(t))) == len(keep):
             updates[t] = subset(t)
@@ -1011,10 +1025,11 @@ class RecordGate:
     def keeps_evidence(self, read) -> bool:
         """``keeps`` for the consensus loaders (fp and nfr evidence, ``load_bam_payload``, the sampling scan), which
         admit duplicates unless ``consensus_duplicates`` is 'exclude'. Other readers follow their own duplicate
-        rule (the read policy's ``duplicates``, peaks' ``include_duplicates``)."""
+        rule (the read policy's ``duplicates``, peaks' ``include_duplicates``). A record whose row the nq gate takes
+        away (``quality_emptied``) is no evidence either."""
         if self.consensus_duplicates == 'exclude' and read.is_duplicate:
             return False
-        return self.keeps(read)
+        return self.keeps(read) and not self.quality_emptied(read)
 
     def _fire_file(self, header, path=None) -> bool:
         if path is None:
@@ -1076,48 +1091,29 @@ class RecordGate:
         return first['min_value'] if first else 0
 
     def quality_emptied(self, read) -> bool:
-        """Whether the nq gate leaves the record no tile: every footprint it places on the reference is scored and
-        below the gate, with no linker between them. The read track (terminal gaps hidden, its default) then draws
-        no row for it, so it measures nothing (the survey gives it no callable coverage). A record with a linker
-        left keeps its row: the gated footprints are holes in it."""
+        """Whether the nq gate takes away the record's row: peaks' tiling of the whole record (the read track's,
+        terminal gaps hidden) has tiles without the gate and none with it. The read track then draws no row, so the
+        record measures nothing: the survey gives it no callable coverage and the consensus loaders no evidence
+        unit. A record with a linker left keeps its row; its gated footprints are holes."""
         floor = self.nq_gate()
         if not floor:
             return False
-        from fiberhmm.scan.peaks_reads import CigarCoordMapper, map_tagged_footprints, read_legacy_is_molecular
+        from fiberhmm.scan.peaks_reads import (SHORT_TERMINAL_FOOTPRINT_BP, TERMINAL_GAP_THRESHOLD, _record_tiles,
+                                               legacy_frame)
+        if read.is_unmapped or read.reference_end is None:
+            return False
         ctx = self._context(read.header)
-        read_length = read.query_length or 0
+        if 'legacy' not in ctx:
+            ctx['legacy'] = legacy_frame(read.header)
+        opts = dict(legacy=ctx['legacy'], group_frame=ctx['frame'], hide_terminal_gaps=True,
+                    terminal_gap_threshold=TERMINAL_GAP_THRESHOLD, short_terminal_footprint_bp=SHORT_TERMINAL_FOOTPRINT_BP,
+                    min_fp_quality=0, molecular_layers=frozenset())
+        lo, hi = int(read.reference_start), int(read.reference_end)
         try:
-            arrays = ma_call_arrays(_read_ma_tags(read, ctx['frame']), read_length=read_length,
-                                    is_reverse=bool(read.is_reverse))
-            if 'nuc' in arrays:
-                starts, lengths, quals = arrays['nuc']
-                starts, lengths = _ints(starts), _ints(lengths)
-            else:
-                starts, lengths = _array_pair(read, 'ns', 'nl')
-                starts, lengths = _ints(starts), _ints(lengths)
-                quals = _byte_list(read.get_tag('nq')) if read.has_tag('nq') else None
-                if starts is not None and lengths is not None and read.is_reverse and read_length > 0:
-                    if 'legacy' not in ctx:
-                        from fiberhmm.scan.peaks_reads import legacy_frame
-                        ctx['legacy'] = legacy_frame(read.header)
-                    if read_legacy_is_molecular(read, ctx['legacy']):
-                        starts = [read_length - (a + n) for a, n in zip(starts, lengths)]
-            if starts is None or lengths is None or not len(starts) or quals is None or \
-                    not (len(quals) == len(starts) == len(lengths)):
-                return False
-            fps = map_tagged_footprints(starts, lengths, [int(q) for q in quals],
-                                        CigarCoordMapper(read.cigartuples or (), read.reference_start), min_fp_quality=0)
-        except (KeyError, ValueError, TypeError, AttributeError, IndexError):
+            return not _record_tiles(read, lo, hi, nq_gate=floor, **opts) and \
+                bool(_record_tiles(read, lo, hi, nq_gate=0, **opts))
+        except Exception:
             return False
-        if not fps or any(fp[3] is None or int(fp[3]) >= floor for fp in fps):
-            return False
-        ordered = sorted(fps, key=lambda fp: fp[0])
-        reach = ordered[0][1]
-        for a, b, *_rest in ordered[1:]:
-            if a > reach:
-                return False                    # a linker between gated footprints stays measured
-            reach = max(reach, b)
-        return True
 
     def normalize(self, read) -> None:
         """Make a gated record's MA what FiberBrowser's read track reads, in place (after the record's identity is
@@ -1199,7 +1195,7 @@ class RecordGate:
                     updates = {'as': (array.array('I', [int(v) for v, k in zip(starts, keep) if k]), None),
                                'al': (array.array('I', [int(v) for v, k in zip(lengths, keep) if k]), None)}
                     if has_aq:
-                        updates['aq'] = (array.array('B', [v for v, k in zip(raw, keep) if k]), None)
+                        updates['aq'] = (_qual_array([v for v, k in zip(raw, keep) if k], read, 'aq'), None)
                     replace_read_tags(read, updates)
 
     def admit(self, read, path=None) -> bool:

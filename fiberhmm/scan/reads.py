@@ -94,6 +94,14 @@ def record_gate(filters: Mapping, paths: Sequence[str] = ()):
     return _GATES[key]
 
 
+def filters_active(filters: Mapping) -> bool:
+    """Whether a read policy's filters read records differently from the defaults: any filter other than
+    ``consensus_duplicates`` (which acts in the consensus loaders only) off its default. FiberHMM 3.3.2's filtered-only
+    behaviour (no-data calibration, filtering before deduplication, haplotypes, cache identity) keys on this."""
+    filters = filters or {}
+    return any(filters.get(k, v) != v for k, v in DEFAULT_READ_POLICY['filters'].items() if k != 'consensus_duplicates')
+
+
 def passes(read, filters: Mapping) -> bool:
     from fiberhmm.inference.chimeras import is_marked_chimera
     if is_marked_chimera(read) and filters.get('chimeras', 'exclude') == 'exclude':

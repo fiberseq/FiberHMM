@@ -851,8 +851,8 @@ def _record_tiles(read, lo, hi, *, legacy, group_frame, hide_terminal_gaps, term
     if terminal_filtered and not has_explicit:
         return None
     if not intervals:
-        if nq_gate > 0 and footprints and all(fp[3] is not None for fp in footprints) and \
-                any(fp[3] < nq_gate for fp in footprints):
+        if nq_gate > 0 and all_footprints and all(fp[3] is not None for fp in all_footprints) and \
+                any(fp[3] < nq_gate for fp in all_footprints):
             # The nq gate left nothing measured here: the view lies in the hole a gated footprint leaves (or the
             # gate removed the record's every tile, when FiberBrowser draws no row). A supplementary row's
             # explicit-evidence fallback must not turn that hole into one accessible tile.

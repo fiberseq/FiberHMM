@@ -296,14 +296,19 @@ def _record_iter(bam, regions, keep=None):
     for chrom, start, end in regions:
         if chrom not in bam.references:
             continue
+        occurrences = {}
         for r in bam.fetch(chrom, max(0, int(start)), int(end)):
             if keep is not None and not keep(r):
                 continue
             key = (r.query_name, r.flag, r.reference_id, r.reference_start)
             if keep is not None:
-                # the whole record too: two distinct records of one key (a twin, a re-annotated copy) are both
-                # evidence, so the first never hides the second (only repeated fetches of one record collapse)
-                key += (r.to_string(),)
+                # Distinct records of one key (a twin, a re-annotated copy) are all evidence: the k-th kept record of
+                # a key (and end) in one fetch is the k-th in every fetch that reaches it, so only repeated fetches
+                # of one record collapse.
+                key += (r.reference_end,)
+                n = occurrences.get(key, 0)
+                occurrences[key] = n + 1
+                key += (n,)
             if key in seen:
                 continue
             seen.add(key)

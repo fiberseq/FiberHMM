@@ -422,9 +422,8 @@ class NucModule(ScanModuleBase):
         # Filtered: any read-policy filter other than consensus_duplicates (which acts in the consensus loaders only)
         # differs from its default. Only a module whose run_unit knows no_data takes it (a subclass with its own
         # run_unit, such as FiberBrowser's live nuc module, keeps 3.3.1's error).
-        from fiberhmm.scan.reads import DEFAULT_READ_POLICY
-        filtered = (gate is not None and gate.active) or any(
-            filters.get(k, v) != v for k, v in DEFAULT_READ_POLICY['filters'].items() if k != 'consensus_duplicates')
+        from fiberhmm.scan.reads import filters_active
+        filtered = filters_active(filters)
         no_data_ok = filtered and mode == 'no_data' and type(self).run_unit is NucModule.run_unit
         for ds in inputs.datasets:
             progress.report('nuc', f'calibrating {ds.dataset_id} ({settings["calibration"]}, {scope} windows)')
@@ -449,7 +448,7 @@ class NucModule(ScanModuleBase):
                                          seeds=int(settings['calibration_seeds']),
                                          n_targets=int(settings['calibration_targets']),
                                          cores=max(1, int(inputs.cores)), regions=regions,
-                                         read_filter=read_filter, filter_before_dedup=gate is not None)
+                                         read_filter=read_filter, filter_before_dedup=filtered)
                 except NoCalibrationMolecules:
                     if not no_data_ok:
                         raise
@@ -460,7 +459,7 @@ class NucModule(ScanModuleBase):
                 mols, _frs, _s, chem = load_population(list(ds.paths), ds_params,
                                                        int(settings['calibration_population']), regions,
                                                        read_filter=read_filter, fiber_reads=False,
-                                                       filter_before_dedup=gate is not None)
+                                                       filter_before_dedup=filtered)
                 if not mols:
                     out['regions'].pop(ds.dataset_id, None)
                     no_data(ds, f'nuc: no usable molecules in the calibration sample of {ds.dataset_id}')
@@ -478,7 +477,7 @@ class NucModule(ScanModuleBase):
                 ref = nucreg_reference(list(ds.paths), ds_params, reg, regions,
                                        n_population=int(settings['calibration_population']),
                                        n_windows=int(ps['reference_windows']), seed=int(ps['reference_seed']),
-                                       read_filter=read_filter, filter_before_dedup=gate is not None,
+                                       read_filter=read_filter, filter_before_dedup=filtered,
                                        cut_windows=int(ps.get('reference_cut_windows', CUT_WINDOWS_DEFAULT)),
                                        min_cut_scores=int(ps.get('reference_min_cut', MIN_CUT_DEFAULT)))
                 if ref is None or (no_data_ok and ps.get('ref_median') is None and ref.to_dict()['median'] is None):

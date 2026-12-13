@@ -573,18 +573,18 @@ def test_unparsable_ma_record_keeps_its_tags_when_annotated(tmp_path):
     path = _bam(tmp_path / 'a.bam', [('r', 0, '1000M', 100, {'MA': 'invalid', 'Ma': '1000;nuc+:101-147'})])
     read = _records(path)['r']
     before = read.to_string()
-    assert _annotate_read(read, [('nfr', '', 100, 200, None, [], '')], {'nfr': ''}) == -1
+    assert _annotate_read(read, [('nfr', '', 100, 200, None, [], '')], {'nfr': ''}, filtered=True) == -1
     assert read.to_string() == before
 
 
-def test_normalize_leaves_a_record_it_cannot_rewrite(tmp_path):
-    """Incompatible repeated sections with an AQ value no byte holds: the record is read as it is, never an error."""
+def test_quality_rewrites_keep_the_records_array_type(tmp_path):
+    """Incompatible repeated sections with AQ values no byte holds: the rewrite keeps the record's array type."""
     path = _bam(tmp_path / 'o.bam', [('r', 0, '1000M', 100, {'MA': '1000;nuc.Q:101-147;nuc.QQ:401-147'})])
     read = _records(path)['r']
     read.set_tag('AQ', array.array('H', [300, 20, 20]))
-    gate = record_gate({'qcfail': 'exclude'}, [path])
-    gate.normalize(read)
-    assert read.get_tag('MA') == '1000;nuc.Q:101-147;nuc.QQ:401-147'
+    record_gate({'qcfail': 'exclude'}, [path]).normalize(read)
+    assert read.get_tag('MA') == '1000;nuc.Q:101-147'
+    assert read.get_tag('AQ').typecode == 'H' and list(read.get_tag('AQ')) == [300]
 
 
 def test_unreadable_signal_tag_is_unknown_not_an_error():
@@ -672,3 +672,119 @@ def test_continuing_a_scan_made_under_earlier_filter_rules_is_refused(tmp_path, 
     (out / 'work' / 'scan_key.json').write_text(json.dumps(key))
     with pytest.raises(ScanRefused, match='earlier FiberHMM'):
         run_units([{'dataset_id': 'x', 'paths': [edge['first']]}], units, continue_run=True, **kw)
+
+
+# ------------------------------------------------------------------ Codex E1 follow-ups
+def test_filters_active_and_read_rules():
+    from fiberhmm.scan.reads import filters_active
+    from fiberhmm.scan.runner import read_rules
+    assert not filters_active(resolve_read_policy({})['filters'])
+    assert not filters_active(resolve_read_policy({'filters': {'consensus_duplicates': 'exclude'}})['filters'])
+    assert filters_active(resolve_read_policy({'filters': {'min_mapq': 30}})['filters'])
+    assert read_rules(resolve_read_policy({})) is None
+    assert read_rules(resolve_read_policy({'filters': {'min_mapq': 30}})) == '3.3.2'
+
+
+def test_unfiltered_annotation_is_331s(tmp_path):
+    """The unparsable-MA guard is for filtered scans only: an unfiltered scan annotates as 3.3.1 did."""
+    from fiberhmm.scan.finalize import _annotate_read
+    path = _bam(tmp_path / 'a.bam', [('r', 0, '400M50D600M', 100, {'MA': '1000;broken'})])
+    read = _records(path)['r']
+    assert _annotate_read(read, [('nfr', '', 510, 540, None, [], '')], {'nfr': ''}) == 0
+
+
+def test_survey_follows_the_peaks_tiling(tmp_path):
+    from fiberhmm.scan.reads import unit_survey
+    from fiberhmm.scan.types import Dataset
+    from fiberhmm.scan.units import plan
+    from fiberhmm.scan.peaks_reads import compact_rows
+    unit = plan({'chrT': 20_000}, genome=True, unit_bp=20_000, stride_bp=20_000)[0][0]
+
+    def both(name, cigar, tags):
+        path = _bam(tmp_path / f'{name}.bam', [(name, 0, cigar, 100, tags)])
+        gate = record_gate(NQ100, [path])
+        with pysam.AlignmentFile(path) as bam:
+            row = bool(compact_rows(bam, 'chrT', 0, 20_000, row_rule='records', record_gate=gate))
+        ds = [Dataset('x', 0, 'hia5-pacbio', (path,), ())]
+        cov = unit_survey(ds, unit, dict(resolve_read_policy({'filters': NQ100}), callable_min_molecules=1))
+        return row, bool(cov['callable']['x'])
+    # a TF call beside a gated nucleosome: the row keeps a gap, and the survey its coverage
+    assert both('tf', '1000M', {'MA': '1000;nuc.Q:401-200;tf.Q:101-20', 'AQ': [20, 200]}) == (True, True)
+    # adjacent gated nucleosomes across a deletion: no row, no coverage
+    assert both('del', '500M100D500M', {'MA': '1000;nuc.Q:301-200,501-200', 'AQ': [20, 20]}) == (False, False)
+
+
+def test_quality_emptied_record_is_no_consensus_evidence(tmp_path):
+    path = _bam(tmp_path / 'e.bam', [('e', 0, '1000M', 100, {'MA': '1000;nuc.Q:1-1000', 'AQ': [20]}),
+                                     ('s', 0x800, '1000M', 100, {'MA': '1000;nuc.Q:1-50', 'AQ': [20]})])
+    gate = record_gate(NQ100, [path])
+    recs = _records(path)
+    assert not gate.keeps_evidence(recs['e'])
+    from fiberhmm.scan.peaks_reads import compact_rows
+    with pysam.AlignmentFile(path) as bam:
+        assert compact_rows(bam, 'chrT', 0, 20_000, row_rule='records', record_gate=gate) == []
+
+
+def test_state_at_admits_as_the_consensus_loaders(tmp_path):
+    """A duplicate is consensus evidence unless consensus_duplicates: state_at measures it under qcfail exclude."""
+    from fiberhmm.scan.states import StateReader, state_at
+    src = str(Path(__file__).parent / 'fixtures' / 'fire_contract' / 'fiberhmm3.2.1_call_ft0.13_fire.bam')
+    read = _records(src)['read_fwd']
+    read.is_duplicate = True
+    a, _b = StateReader(read.header, nucleosomes='calls').nucleosomes(read)[0]
+    kw = dict(nucleosomes='calls', path=src)
+    assert state_at(read, 'nfr.region', 'chrT', a + 10, a + 20, read_policy={'qcfail': 'exclude'}, **kw) == '0'
+    assert state_at(read, 'nfr.region', 'chrT', a + 10, a + 20, read_policy={'consensus_duplicates': 'exclude'},
+                    **kw) == '.'
+
+
+def test_receipts_are_per_stratum(edge):
+    from fiberhmm.inference.consensus.bam import load_bam_payload
+    paths = [edge['first']]
+    payload = load_bam_payload([dict(dataset_id='a', paths=paths), dict(dataset_id='b', paths=paths)], REGION,
+                               record_gate=record_gate({'min_footprints': 5}, paths))
+    a, b = (s['model_manifest']['read_filters'] for s in payload['strata'])
+    a.clear()
+    assert b == {'min_footprints': 5}
+
+
+def test_module_receipt_unchanged_without_a_quality_floor():
+    from fiberhmm.scan.runner import _module_block
+    from fiberhmm.scan.modules.peaks import PeaksModule
+
+    class Custom(PeaksModule):
+        def load_policy(self, settings):
+            return dict(super().load_policy(settings), min_fp_quality=None)
+    mod = Custom()
+    block = _module_block('peaks', mod, mod.resolve({}), None, resolve_read_policy({}))
+    assert block['load_policy']['min_fp_quality'] is None
+
+
+def test_sampled_replay_remembers_a_recall_exclusion(tmp_path, monkeypatch):
+    """Four Hia5 molecules, one with an inconsistent annotation (hard clip, MA one base longer), sampled one at a
+    time: the later tranche meets the excluded molecule again after its alignment was dropped. 3.3.1 stopped
+    ('could not identify every representative alignment'); now it is excluded again, as a full load excludes it."""
+    import fiberhmm.inference.consensus.loader_sampling as LS
+    from fiberhmm.inference.consensus.bam import load_bam_payload
+    from fiberhmm.inference.consensus.parameters import parse_options
+    src = Path(__file__).parent / 'fixtures' / 'fire_contract' / 'fiberhmm3.2.1_call_ft0.6.2_fire.bam'
+    with pysam.AlignmentFile(str(src)) as b:
+        header = b.header
+        rev = next(r for r in b.fetch(until_eof=True) if r.is_reverse)
+    path = tmp_path / 'e.bam'
+    with pysam.AlignmentFile(str(path), 'wb', header=header) as out:
+        for i in range(4):
+            a = pysam.AlignedSegment.fromstring(rev.to_string(), out.header)
+            a.query_name = f'r{i}'
+            if i == 1:
+                a.cigarstring = f'{rev.query_length}M1H'
+                n, rest = str(a.get_tag('MA')).split(';', 1)
+                a.set_tag('MA', f'{int(n) + 1};{rest}')
+            out.write(a)
+    pysam.index(str(path))
+    monkeypatch.setattr(LS, 'OVERSAMPLE', 1.0)
+    opts = parse_options({'cr': {'engine': 'lattice_recaller'},
+                          'recaller': {'max_discovery_molecules': 1, 'max_quantification_molecules': 1, 'sample_seed': 1}})
+    payload = load_bam_payload([dict(dataset_id='x', paths=[str(path)], chemistry='hia5-pacbio')],
+                               dict(chrom='chrT', start=0, end=8000), opts)
+    assert 'r1' not in {u['read_name'] for s in payload['strata'] for u in s['units']}

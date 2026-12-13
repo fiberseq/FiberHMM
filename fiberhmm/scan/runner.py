@@ -269,11 +269,11 @@ def _units_block(units: Sequence[ScanUnit], info: Mapping[str, Any]) -> dict:
 def _module_block(name, mod, settings, calibration_sha, policy=None) -> dict:
     decls = mod.feature_types()
     load_policy = mod.load_policy(settings)
-    if policy is not None and 'min_fp_quality' in load_policy:
+    floor = int(((policy or {}).get('filters') or {}).get('min_fp_quality', 0) or 0)
+    if floor > 0 and 'min_fp_quality' in load_policy:
         # The loading receipt names the footprint quality floor the module actually reads with: the read policy's
         # (a module's own value is the floor without one). Not part of the scan ID.
-        load_policy = dict(load_policy, min_fp_quality=max(int(load_policy['min_fp_quality'] or 0),
-                                                           int(policy['filters'].get('min_fp_quality', 0))))
+        load_policy = dict(load_policy, min_fp_quality=max(int(load_policy['min_fp_quality'] or 0), floor))
     return dict(version=mod.version, experimental=bool(mod.experimental), reconcile=mod.reconcile,
                 max_support_bp=int(mod.max_support_bp), settings=settings,
                 settings_hash=I.settings_hash(settings), load_policy=load_policy,
@@ -303,11 +303,12 @@ READ_RULES = '3.3.2'
 
 
 def read_rules(policy: Mapping[str, Any]):
-    """``READ_RULES`` for a policy with read-track filters (keys the resolved policy keeps only off their defaults),
-    else None."""
+    """``READ_RULES`` for a policy with any filter off its default (3.3.1's admission keys too: min_mapq alone now
+    gives no-data calibration and filters before deduplicating), else None."""
     from .read_filters import FILTER_DEFAULTS
+    from .reads import filters_active
     filters = (policy or {}).get('filters') or {}
-    return READ_RULES if any(k in filters for k in FILTER_DEFAULTS) else None
+    return READ_RULES if filters_active(filters) or any(k in filters for k in FILTER_DEFAULTS) else None
 
 
 def base_key(contigs_sha: str, resolved, policy: Mapping[str, Any]) -> str:

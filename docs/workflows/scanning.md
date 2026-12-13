@@ -258,9 +258,9 @@ Under any of these filters, FiberHMM 3.3.2 also:
   with another quality spec (which the read track ignores) is left out, with
   its `AQ` bytes and `AN` names;
 - leaves a footprint the `nq` gate removes as a hole: the stretch it covered
-  is unmeasured, never an accessible tile. A record with no linker left
-  between its gated footprints gives no row and no callable coverage (the
-  read track draws no row for it);
+  is unmeasured, never an accessible tile. A record whose every tile the gate
+  takes away gives no row, no callable coverage and no consensus evidence
+  (the read track draws no row for it);
 - treats a dataset the filters leave without calibration molecules as no
   data: `nuc` records it under `no_data` in its calibration record and reads
   no molecule of it (its columns in pooled tables are empty), and the other
@@ -301,7 +301,8 @@ stratum's `model_manifest.read_filters`. `fiberhmm-consensus` and
 `fiberhmm-transfer` take no read filters, and refuse saved evidence that was
 loaded under filters (`--evidence`, `--resume`); reload it from the BAMs.
 `fiberhmm.scan.states.state_at(..., read_policy=manifest['read_policy'])`
-reads a record as that scan did: a record the policy leaves out is `.`.
+reads a record as that scan's consensus loaders did: a record their filters
+leave out is `.`.
 
 ## Signal-BAM inputs
 

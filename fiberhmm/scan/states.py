@@ -238,18 +238,21 @@ def state_at(read, type_id: str, chrom: str, start: int, end: Optional[int] = No
     For many records of one BAM, build one :class:`StateReader` and call its ``state_at``.
 
     ``read_policy``: a scan read policy (``{'filters': {...}}``, e.g. a scan manifest's ``read_policy``, or the
-    filters mapping itself), read as the scan reads it: a record the policy leaves out is ``'.'`` (not measured),
+    filters mapping itself), read as the scan's consensus loaders read it: a record their read-track filters leave out
+    is ``'.'`` (not measured),
     and the policy's quality gates apply to a copy of the record first (the caller's record is not changed).
     ``path``: the record's BAM, for FIRE-scored quality gates. Default None: the record as it is (3.3.1)."""
     if read_policy is not None:
-        from .reads import passes, record_gate, resolve_read_policy
+        from .reads import record_gate, resolve_read_policy
         filters = read_policy.get('filters', read_policy) if isinstance(read_policy, Mapping) else None
         if not isinstance(filters, Mapping):
             raise ValueError('state_at: read_policy must be a read policy or its filters mapping')
         filters = resolve_read_policy({'filters': dict(filters)})['filters']
-        if not passes(read, filters):
-            return '.'
         gate = record_gate(filters, [path] if path else ())
+        # The scan's consensus loaders admit records by their own rules (MAPQ from the loader settings, duplicates
+        # unless consensus_duplicates) and then by the read-track filters (keeps_evidence): so does this.
+        if gate is not None and not gate.keeps_evidence(read):
+            return '.'
         if gate is not None:
             import pysam
             read = pysam.AlignedSegment.fromstring(read.to_string(), read.header)

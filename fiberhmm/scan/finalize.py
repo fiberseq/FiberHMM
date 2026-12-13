@@ -442,6 +442,7 @@ def _annotated_name(ds, input_index: int, path: str) -> str:
 
 
 def _open_annotated(out: Path, manifest, datasets, mods, decls, command):
+    from .reads import filters_active
     import pysam
     from fiberhmm.io.bam_header import append_coord_marker, append_ma_types, append_pg_record
     from fiberhmm.io.scan_ma import scan_contract_line, with_scan_contracts
@@ -481,21 +482,23 @@ def _open_annotated(out: Path, manifest, datasets, mods, decls, command):
             dest = pysam.AlignmentFile(str(tmp), 'wb', header=header)
             handles[(ds.dataset_id, i)] = dict(src=src, dest=dest, tmp=tmp, final=target_dir / name, dataset=ds,
                                                owned={g.group: g.spec for _n, m, s in mods for g in m.active_ma_groups(s)},
-                                               input_index=i, source=path, written=0, marked=0, skipped=0)
+                                               input_index=i, source=path, written=0, marked=0, skipped=0,
+                                               filtered=filters_active(manifest['read_policy'].get('filters')))
     return handles
 
 
-def _annotate_read(read, entries, owned):
+def _annotate_read(read, entries, owned, filtered=False):
     """Write this scan's groups on one record. ``owned``: group -> spec of every group the scan writes;
     each is replaced, so a record with no new entry loses an older scan's marks of the same group. Inputs
     are molecular frame (checked before annotating), so no other annotation is touched. A record whose legacy
     calls cannot be expressed as MA keeps its tags and gets no scan group (returns -1)."""
     from fiberhmm.io.scan_ma import LegacyScopeError, ma_read_length, project_to_molecule, replace_scan_groups
-    if entries and read.has_tag('MA'):
+    if filtered and entries and read.has_tag('MA') and read.has_tag('Ma'):
         from fiberhmm.scan.read_filters import ma_tag_is_spec
         if not ma_tag_is_spec(str(read.get_tag('MA'))):
-            # An MA FiberHMM cannot parse (the read-policy filters read the Ma beside it, so modules may have
-            # marks for it): the record keeps its tags and gets no scan group, as a legacy record out of scope.
+            # Under read-policy filters the modules read the Ma beside an MA FiberHMM cannot parse, so they may have
+            # marks for the record: it keeps its tags and gets no scan group, as a legacy record out of scope.
+            # (Unfiltered scans are 3.3.1's.)
             return -1
     try:
         return _annotate_read_inner(read, entries, owned)
@@ -554,7 +557,7 @@ def _write_annotated_contig(handles, chrom, ann, cunits, full_copy):
                 occ = seen.get(sha, 0)
                 seen[sha] = occ + 1
                 entries = planned.get((sha, occ))
-            n = _annotate_read(read, entries, owned)
+            n = _annotate_read(read, entries, owned, h.get('filtered', False))
             if n > 0:
                 h['marked'] += 1
             elif n < 0:

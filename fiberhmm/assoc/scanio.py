@@ -166,6 +166,8 @@ def haplotypes_from_bams(scan, mi: MoleculeIndex, tag: str = 'HP', regions=None)
 
     def admitted(r):
         return passes(r, admission)
+    from fiberhmm.scan.reads import filters_active
+    active = filters_active(filters)
     for ds in scan.manifest.get('datasets', []):
         wq = want.get(ds['dataset_id'])
         if not wq:
@@ -180,8 +182,8 @@ def haplotypes_from_bams(scan, mi: MoleculeIndex, tag: str = 'HP', regions=None)
                 it = (bam.fetch(c, s, e) for c, s, e in regions) if regions is not None else [bam.fetch(until_eof=True)]
                 for chunk in it:
                     for r in chunk:
-                        if gate is not None and gate.active and r.query_name in wq and not (
-                                admitted(r) and gate.keeps(r)):
+                        if active and r.query_name in wq and not (
+                                admitted(r) and (gate is None or gate.keeps(r))):
                             continue
                         for i in wq.get(r.query_name, ()):
                             val[i].add(r.get_tag(tag) if r.has_tag(tag) else 0)
