@@ -271,8 +271,11 @@ Under any of these filters, FiberHMM 3.3.2 also:
 
 `--continue` and extending refuse a scan made under filters by an earlier
 FiberHMM (its filters read some records differently); write a new scan.
-`consensus_duplicates` acts in the consensus loaders only; on its own it
-changes nothing else.
+`consensus_duplicates` acts where the consensus loaders' molecules are read:
+the loaders leave duplicates out (and replay each file on its own), and
+`fiberhmm-assoc` takes no haplotype from a duplicate they left out. On its own
+it changes nothing else: peaks, the survey and nuc read records as without
+filters.
 
 ### What the filters leave as they are
 
