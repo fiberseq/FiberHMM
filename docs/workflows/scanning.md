@@ -217,6 +217,8 @@ the records the browser shows (FiberBrowser sends them with every scan):
   footprint calls over the whole record: its `MA` nucleosome calls that place
   on the reference, else its `ns`/`nl` calls, else the stretches between its
   accessible calls, else its `MA` footprint annotations (a TF-only record).
+  Legacy `ns`/`nl` and `as`/`al` calls are placed in the frame the file's
+  header declares (FiberHMM 3.3.2), as the read track places them.
 - `uncalled` (`include` or `exclude`, default `include`): `exclude` drops
   records without footprint calls (no non-empty `MA` nuc/msp/tf group, no
   non-empty `ns`/`nl` or `as`/`al` pair).

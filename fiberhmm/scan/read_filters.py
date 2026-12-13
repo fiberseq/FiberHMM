@@ -261,8 +261,12 @@ def _ints(values):
     return [int(v) for v in values]
 
 
-def _mapped_count(read, starts, lengths, seq_frame: bool) -> int:
-    """FiberBrowser ``_mapped_legacy_count``: the footprints the read loader places on the reference."""
+def _mapped_count(read, starts, lengths, seq_frame: bool, legacy=None) -> int:
+    """FiberBrowser ``_mapped_legacy_count``: the footprints the read loader places on the reference.
+
+    ``legacy``: the file's legacy frame (``peaks_reads.legacy_frame`` of its header), which the read track uses to
+    place legacy calls; None keeps the per-record rule (an MA ``nuc.``/``msp.``/``tf.`` section marks the record's
+    legacy tags molecular), which is the file rule's fallback when a header declares no frame."""
     from fiberhmm.scan.peaks_reads import CigarCoordMapper, map_tagged_footprints
     starts, lengths = _ints(starts), _ints(lengths)
     if starts is None or lengths is None or len(starts) != len(lengths):
@@ -270,7 +274,12 @@ def _mapped_count(read, starts, lengths, seq_frame: bool) -> int:
     if not starts:
         return 0
     read_length = read.query_length or 0
-    if not seq_frame and _legacy_molecular_per_read(read) and read.is_reverse and read_length > 0:
+    if legacy is not None:
+        from fiberhmm.scan.peaks_reads import read_legacy_is_molecular
+        molecular = not seq_frame and read_legacy_is_molecular(read, legacy)
+    else:
+        molecular = not seq_frame and _legacy_molecular_per_read(read)
+    if molecular and read.is_reverse and read_length > 0:
         starts = [read_length - (s + l) for s, l in zip(starts, lengths)]
     cigar = read.cigartuples
     if cigar:
@@ -302,7 +311,7 @@ def _msp_complement(starts, lengths, read_length):
     return msp_complement(starts, lengths, read_length)
 
 
-def footprint_call_count(read, group_frame) -> int:
+def footprint_call_count(read, group_frame, legacy=None) -> int:
     """FiberBrowser ``footprint_call_count``: MA nuc calls that place on the reference, else ns/nl, else the
     stretches between MA msp (else as/al) calls, else the MA/Ma footprint annotations (a TF-only record)."""
     try:
@@ -313,14 +322,14 @@ def footprint_call_count(read, group_frame) -> int:
             return _mapped_count(read, arrays['nuc'][0], arrays['nuc'][1], True)
         starts, lengths = _array_pair(read, 'ns', 'nl')
         if starts is not None:
-            return _mapped_count(read, starts, lengths, False)
+            return _mapped_count(read, starts, lengths, False, legacy)
         if 'msp' in arrays:
             cs, cl = _msp_complement(arrays['msp'][0], arrays['msp'][1], read_length)
             return _mapped_count(read, cs, cl, True)
         ms, ml = _array_pair(read, 'as', 'al')
         if ms is not None:
             cs, cl = _msp_complement(ms, ml, read_length)
-            return _mapped_count(read, cs, cl, False)
+            return _mapped_count(read, cs, cl, False, legacy)
         for tag in ('MA', 'Ma'):
             if read.has_tag(tag) and (tag == 'Ma' or not read.has_tag('Ma') or ma_tag_is_spec(str(read.get_tag(tag)))):
                 return ma_footprint_count(read.get_tag(tag))
@@ -329,11 +338,11 @@ def footprint_call_count(read, group_frame) -> int:
     return 0
 
 
-def record_footprint_count(read, group_frame, min_fp_quality: int = 0) -> int:
+def record_footprint_count(read, group_frame, min_fp_quality: int = 0, legacy=None) -> int:
     """FiberBrowser ``record_footprint_count``: the whole-record count; with ``min_fp_quality`` only MA nuc
     (first AQ byte, nq) or legacy nq calls of at least that quality count (calls without a quality count)."""
     if int(min_fp_quality or 0) <= 0:
-        return footprint_call_count(read, group_frame)
+        return footprint_call_count(read, group_frame, legacy)
     q = int(min_fp_quality)
 
     def kept(starts, lengths, quals):
@@ -351,13 +360,14 @@ def record_footprint_count(read, group_frame, min_fp_quality: int = 0) -> int:
         if starts is not None:
             nq = list(read.get_tag('nq')) if read.has_tag('nq') else None
             s, l = kept(list(starts), list(lengths), nq)
-            return _mapped_count(read, s, l, False)
+            return _mapped_count(read, s, l, False, legacy)
     except (KeyError, ValueError, TypeError, AttributeError):
         return 0
-    return footprint_call_count(read, group_frame)
+    return footprint_call_count(read, group_frame, legacy)
 
 
-def passes_call_rule(read, group_frame, *, uncalled: str, min_footprints: int, min_fp_quality: int) -> bool:
+def passes_call_rule(read, group_frame, *, uncalled: str, min_footprints: int, min_fp_quality: int,
+                     legacy=None) -> bool:
     """FiberBrowser ``record_passes_call_rule`` (``hide_uncalled`` = ``uncalled == 'exclude'``), plus
     ``min_fp_quality`` at any threshold: a called record none of whose quality-scored footprints reaches it is
     dropped, as the read track draws no footprint of it. QC-fail and supplementary records are exempt."""
@@ -372,15 +382,16 @@ def passes_call_rule(read, group_frame, *, uncalled: str, min_footprints: int, m
         # min_fp_quality only
         if not record_has_calls(read):
             return True
-        return not (record_footprint_count(read, group_frame, q) == 0 and footprint_call_count(read, group_frame) > 0)
+        return not (record_footprint_count(read, group_frame, q, legacy) == 0
+                    and footprint_call_count(read, group_frame, legacy) > 0)
     if not record_has_calls(read):
         return not hide and threshold <= 0
     if threshold <= 0:
         if q > 0:
-            return not (record_footprint_count(read, group_frame, q) == 0
-                        and footprint_call_count(read, group_frame) > 0)
+            return not (record_footprint_count(read, group_frame, q, legacy) == 0
+                        and footprint_call_count(read, group_frame, legacy) > 0)
         return True
-    return record_footprint_count(read, group_frame, q) >= threshold
+    return record_footprint_count(read, group_frame, q, legacy) >= threshold
 
 
 # ------------------------------------------------------------------ signal (FiberBrowser signal_evidence)
@@ -920,9 +931,12 @@ class RecordGate:
         ctx = self._context(read.header)
         if self.signal and not keeps_signal(read, self.signal, ctx['provenance']):
             return False
+        if self.call_rule and 'legacy' not in ctx:
+            from fiberhmm.scan.peaks_reads import legacy_frame
+            ctx['legacy'] = legacy_frame(read.header)
         if self.call_rule and not passes_call_rule(read, ctx['frame'], uncalled=self.uncalled,
                                                    min_footprints=self.min_footprints,
-                                                   min_fp_quality=self.min_fp_quality):
+                                                   min_fp_quality=self.min_fp_quality, legacy=ctx['legacy']):
             return False
         return True
 

@@ -102,3 +102,47 @@ def test_new_keys_reach_fp_and_nfr_in_a_scan(edge, tmp_path):
     assert a['scan_id'] != b['scan_id']
     assert b['read_policy']['filters']['qcfail'] == 'exclude'
     assert 'qcfail' not in a['read_policy']['filters']
+
+
+# ------------------------------------------------------------------ A-H5: the file's legacy frame in the gate
+def _legacy_reverse(tmp_path, header_co=('fiberhmm:coord=molecular',), pg=None):
+    header = {'HD': {'VN': '1.6', 'SO': 'coordinate'}, 'SQ': [{'SN': 'chr1', 'LN': 10_000}], 'CO': list(header_co)}
+    if pg:
+        header['PG'] = pg
+    path = tmp_path / 'legacy.bam'
+    with pysam.AlignmentFile(str(path), 'wb', header=header) as out:
+        a = pysam.AlignedSegment(out.header)
+        a.query_name, a.flag, a.reference_id, a.reference_start = 'r', 16, 0, 100
+        a.mapping_quality = 60
+        a.cigarstring = '200S800M'
+        a.query_sequence = 'A' * 1000
+        a.set_tag('ns', array.array('I', [10, 400]))
+        a.set_tag('nl', array.array('I', [147, 147]))
+        out.write(a)
+    pysam.index(str(path))
+    return str(path)
+
+
+def test_gate_counts_legacy_calls_in_the_files_frame(tmp_path):
+    """A reverse 200S800M record of a coord=molecular file: its ns [10, 400] are molecular, so both footprints
+    place in the aligned part (the read track draws two). 3.3.1 used the per-record rule (no MA section: SEQ
+    frame) and counted one, dropping the record at Min footprints 2."""
+    from fiberhmm.scan.peaks_reads import compact_rows
+    path = _legacy_reverse(tmp_path)
+    read = _records(path)['r']
+    gate = record_gate({'min_footprints': 2}, [path])
+    assert gate.keeps(read)
+    assert not record_gate({'min_footprints': 3}, [path]).keeps(read)
+    with pysam.AlignmentFile(path) as bam:
+        rows = compact_rows(bam, 'chr1', 0, 10_000, row_rule='records', record_gate=gate)
+    assert len(rows) == 1 and sum(1 for iv in rows[0]['intervals'] if iv[2] > 0) == 2
+
+
+def test_gate_keeps_the_per_record_rule_when_the_file_declares_no_frame(tmp_path):
+    from fiberhmm.scan.read_filters import footprint_call_count, ma_group_frame_of_read
+    from fiberhmm.scan.peaks_reads import legacy_frame
+    path = _legacy_reverse(tmp_path, header_co=())
+    read = _records(path)['r']
+    assert legacy_frame(read.header) == (False, True)                  # unknown: the per-record fallback
+    frame = ma_group_frame_of_read(read)
+    assert footprint_call_count(read, frame, legacy_frame(read.header)) == footprint_call_count(read, frame)
