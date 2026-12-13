@@ -1,5 +1,16 @@
 {
 "_about": "FiberHMM 3.3.1 (56eb567c) default-policy outputs from tests/golden331.py: fiberhmm-scan with annotation (real-tool fixtures, DddA locus variant) and the consensus BAM loader. Versions and absolute paths masked. Tables compared field by field (floats within 1e-9 relative).",
+"_env": {
+"note": "written identically under Python 3.10 (numpy 1.26.4, scipy 1.15.3, pysam 0.24.0) and Python 3.11 (numpy 2.4.6, scipy 1.17.1, pysam 0.24.1); with these builds the comparison is exact",
+"numpy": [
+"1.26.4",
+"2.4.6"
+],
+"pysam": [
+"0.24.0",
+"0.24.1"
+]
+},
 "consensus": {
 "plain": {
 "floats_6g_sha256": "f40d55807c10a0dba79ce6003c3ff2d46d88dea2c233a2d445d222358cefb96f",

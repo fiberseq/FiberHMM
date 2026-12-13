@@ -870,13 +870,22 @@ def test_defaults_equal_331(tmp_path, explicit):
     sys.path.insert(0, str(GOLDEN_331.parent.parent))
     from golden331 import capture
     from fiberhmm.scan.read_filters import FILTER_DEFAULTS
+    import numpy
     golden = json.loads(GOLDEN_331.read_text())
     got = capture(tmp_path / 'g', explicit_filters=dict(FILTER_DEFAULTS, min_mapq=0, duplicates='exclude',
                                                        chimeras='exclude') if explicit else None)
+    # With the numpy and pysam builds the golden was written with, everything compares exactly (tables line for
+    # line, calibration records, manifests, scan keys and IDs, the consensus digests); other builds round floats
+    # differently in the last bits, so floats then compare within 1e-9 (6 significant digits for the consensus).
+    exact = numpy.__version__ in golden['_env']['numpy'] and pysam.__version__ in golden['_env']['pysam']
     for name in ('fh321_ft13', 'fh300', 'locus_variant', 'edge', 'edge_ma', 'edge_repeat'):
         g, w = got[name], golden[name]
+        if exact:
+            assert g == w, name
+            continue
         assert _same_value(g['tables'], w['tables'], name) is None
         assert _same_value(g['calibration'], w['calibration'], name) is None
+        assert _same_value(_without_digests(g['scan_key']), _without_digests(w['scan_key']), name) is None
         assert g['scan_key']['base'] == w['scan_key']['base'], name
         assert g['scan_key']['read_policy'] == w['scan_key']['read_policy'] == w['manifest']['read_policy'], name
         assert g['manifest']['read_policy'] == w['manifest']['read_policy'], name
@@ -889,7 +898,7 @@ def test_defaults_equal_331(tmp_path, explicit):
     for name in ('consensus', 'consensus_edge'):
         for load, want in golden[name].items():
             have = dict(got[name][load])
-            if 'sha256_exact' in want:
-                have.pop('sha256_exact')            # informational: floats compare to 6 significant digits
+            if 'sha256_exact' in want and not exact:
+                have.pop('sha256_exact')            # other builds: floats compare to 6 significant digits
                 want = {k: v for k, v in want.items() if k != 'sha256_exact'}
             assert have == want, (name, load)
