@@ -432,6 +432,9 @@ def locus_default(tmp_path_factory, locus_variant):
 # quality propagation is asserted in test_quality_keys_reach_the_consensus_loader).
 EVERY = ('callable', 'fp', 'nfr', 'nuc', 'peaks')
 CALLS = ('nfr', 'nuc', 'peaks')
+# uncalled alone: peaks, nuc and the callable territory never read an uncalled record; the consensus loaders (fp,
+# nfr) do, unless the policy leaves them out
+UNCALLED_CHANGES = ('fp', 'nfr')
 
 
 @pytest.mark.parametrize('filters,modules', [
@@ -453,6 +456,31 @@ def test_each_key_reaches_the_modules_in_workers(tmp_path, locus_variant, locus_
     assert m0['scan_id'] != m1['scan_id']
     for key, value in filters.items():
         assert m1['read_policy']['filters'][key] == value
+
+
+def test_uncalled_alone_reaches_the_modules_in_workers(tmp_path, locus_variant):
+    """A-M7: ``uncalled`` on its own (no Min footprints beside it) reaches every module, in one process and in
+    workers: a quarter of the locus's records lose their calls, and excluding them changes the scan."""
+    src = tmp_path / 'uncalled.bam'
+    with pysam.AlignmentFile(locus_variant) as bam:
+        header = bam.header.to_dict()
+        records = list(bam.fetch(until_eof=True))
+    with pysam.AlignmentFile(str(src), 'wb', header=header) as out:
+        for i, r in enumerate(records):
+            a = pysam.AlignedSegment.fromstring(r.to_string(), out.header)
+            if i % 4 == 0:
+                a.set_tag('MA', a.get_tag('MA').split(';')[0])
+                a.set_tag('AQ', None)
+            out.write(a)
+    pysam.index(str(src))
+    filters = {'uncalled': 'exclude'}
+    base = _tables(_locus_scan(tmp_path / 'default', str(src)))
+    one = _locus_scan(tmp_path / 'one', str(src), filters)
+    many = _locus_scan(tmp_path / 'many', str(src), filters, cores=3)
+    assert _tables(one) == _tables(many)
+    mine = _tables(one)
+    changed = {k.split('/')[0].replace('.tsv.bgz', '') for k in base if base[k] != mine.get(k)}
+    assert set(UNCALLED_CHANGES) <= changed, sorted(changed)
 
 
 def test_quality_keys_reach_the_consensus_loader(locus_variant):

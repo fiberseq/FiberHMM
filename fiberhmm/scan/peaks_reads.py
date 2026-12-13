@@ -218,7 +218,7 @@ def terminal_gap_rejects(sorted_footprints, ref_start, ref_end, terminal_gap_thr
 
 def build_intervals_from_footprints(footprints, ref_start, ref_end, region_start, region_end, *,
                                     hide_terminal_gaps=True, terminal_gap_threshold=TERMINAL_GAP_THRESHOLD,
-                                    call_extent=None, nq_gate=0):
+                                    call_extent=None, nq_gate=0, nq_scored=None):
     """(intervals, terminal_filtered): ``[start, end, size]`` relative to region_start."""
     if not footprints:
         return [], False
@@ -229,7 +229,9 @@ def build_intervals_from_footprints(footprints, ref_start, ref_end, region_start
     # A layer quality gate on nq (FiberBrowser apply_quality_filters on the read's footprints): footprints below it
     # leave the tiling, and their span stays unmeasured (no gap tile bridges it). Only when every footprint has nq.
     # FiberBrowser applies the gate when the read has qualities: a footprint past them (a truncated nq) is dropped too.
-    gated = nq_gate > 0 and any(fp[3] is not None for fp in fps)
+    # ``nq_scored``: whether the read has qualities at all (the caller's, before a footprint floor removed any).
+    scored = any(fp[3] is not None for fp in fps) if nq_scored is None else nq_scored
+    gated = nq_gate > 0 and scored
     for a, b, size, _i in walk_read_intervals([(fp[0], fp[1], fp[2]) for fp in fps], ref_start, ref_end,
                                               region_start, region_end, hide_terminal_gaps, call_extent=call_extent):
         if gated and _i is not None and (fps[_i][3] is None or fps[_i][3] < nq_gate):
@@ -750,7 +752,7 @@ def lift_hidden_predicate(header):
 
 
 def _record_tiles(read, lo, hi, *, legacy, group_frame, hide_terminal_gaps, terminal_gap_threshold,
-                  short_terminal_footprint_bp, min_fp_quality, molecular_layers, nq_gate=0):
+                  short_terminal_footprint_bp, min_fp_quality, molecular_layers, nq_gate=0, ma_call_rule=False):
     """A record's tiles inside [lo, hi) as absolute ``[start, end, size]`` (deletion cuts applied), or None
     when FiberBrowser shows no row for it there."""
     ref_start, ref_end = read.reference_start, read.reference_end
@@ -771,6 +773,13 @@ def _record_tiles(read, lo, hi, *, legacy, group_frame, hide_terminal_gaps, term
     ma_tags = ma_tags_of(read, group_frame)
     ma_arrays = ma_call_arrays(ma_tags, read_length=read_length, is_reverse=read.is_reverse,
                                molecular_layers=molecular_layers)
+    if ma_call_rule and ma_tags is not None:
+        # FiberBrowser's ma_call_arrays reads an MA only when it holds a non-empty call group; an MA whose groups
+        # are all empty leaves the legacy calls to the read row (the gate counts them so). Read-policy scans only:
+        # unfiltered peaks rows are 3.3.1's.
+        from fiberhmm.scan.read_filters import _ma_has_call_group
+        if not _ma_has_call_group(str(ma_tags[0])):
+            ma_arrays = {}
     from_ma = False
     if 'nuc' in ma_arrays:
         ns_tag, nl_tag, nq_tag = ma_arrays['nuc']
@@ -805,6 +814,7 @@ def _record_tiles(read, lo, hi, *, legacy, group_frame, hide_terminal_gaps, term
     except Exception:
         return None
     nq = _optional_ints(nq_tag)
+    nq_scored = bool(nq)          # the read has qualities: the nq gate applies to every footprint (FiberBrowser)
     if len(ns) != len(nl):
         return None
     if not from_ma and read.is_reverse and read_length > 0 and read_legacy_is_molecular(read, legacy):
@@ -847,13 +857,13 @@ def _record_tiles(read, lo, hi, *, legacy, group_frame, hide_terminal_gaps, term
     else:
         intervals, terminal_filtered = build_intervals_from_footprints(
             footprints, ref_start, ref_end, lo, hi, hide_terminal_gaps=hide_terminal_gaps,
-            terminal_gap_threshold=terminal_gap_threshold, call_extent=call_extent, nq_gate=nq_gate)
+            terminal_gap_threshold=terminal_gap_threshold, call_extent=call_extent, nq_gate=nq_gate,
+            nq_scored=nq_scored if nq_gate > 0 else None)
         intervals = [[a + lo, b + lo, size] for a, b, size in intervals]
     if terminal_filtered and not has_explicit:
         return None
     if not intervals:
-        if nq_gate > 0 and any(fp[3] is not None for fp in all_footprints) and \
-                any(fp[3] is None or fp[3] < nq_gate for fp in all_footprints):
+        if nq_gate > 0 and nq_scored and any(fp[3] is None or fp[3] < nq_gate for fp in all_footprints):
             # The nq gate left nothing measured here: the view lies in the hole a gated footprint leaves (or the
             # gate removed the record's every tile, when FiberBrowser draws no row). A supplementary row's
             # explicit-evidence fallback must not turn that hole into one accessible tile.
@@ -926,7 +936,8 @@ def compact_rows(bam, chrom, region_start, region_end, *, legacy_frame_value=Non
     opts = dict(legacy=legacy, group_frame=group_frame, hide_terminal_gaps=hide_terminal_gaps,
                 terminal_gap_threshold=terminal_gap_threshold, short_terminal_footprint_bp=short_terminal_footprint_bp,
                 min_fp_quality=min_fp_quality, molecular_layers=molecular_layers,
-                nq_gate=record_gate.nq_gate() if record_gate is not None else 0)
+                nq_gate=record_gate.nq_gate() if record_gate is not None else 0,
+                ma_call_rule=record_gate is not None and record_gate.active)
     rows = []
     include_qcfail = record_gate is None or record_gate.qcfail != 'exclude'
     for read in _anchors(bam, chrom, region_start, region_end, include_duplicates, row_rule, hidden, include_chimeras,

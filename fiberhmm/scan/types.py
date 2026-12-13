@@ -97,6 +97,9 @@ class ScanInputs:
     #: 'no_data' (FiberHMM 3.3.2: the module records the dataset under ``no_data`` and gives it no output). Scans
     #: run with 'no_data'; direct callers of ``calibrate`` choose. Without filters an empty dataset always raises.
     empty_calibration: str = 'error'
+    #: Whether the scan's inputs were filtered before any module read them (signal-BAM inputs with signal filters):
+    #: such a dataset left empty is no data too (with ``empty_calibration='no_data'``), as under read-policy filters.
+    input_filtered: bool = False
 
 
 class Progress(Protocol):

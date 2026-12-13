@@ -19,7 +19,9 @@ DEFAULT_READ_POLICY = {
                 # they leave the resolved policy, so a default policy (and its scan key) is 3.3.0's.
                 'min_footprints': 0, 'uncalled': 'include', 'min_fp_quality': 0, 'signal': {}, 'quality': [],
                 # FiberHMM 3.3.2, opt-in: plain QC-fail records out, and duplicates out of the consensus loaders too
-                'qcfail': 'include', 'consensus_duplicates': 'include'},
+                'qcfail': 'include', 'consensus_duplicates': 'include',
+                # FiberHMM 3.3.2, opt-in: Spanning reads only in the consensus loaders (records covering the region)
+                'consensus_nonspanning': 'include'},
     'caps': {'max_discovery_molecules': 0, 'max_quantification_molecules': 0, 'sample_seed': 1},
     'callable_min_molecules': 5,
 }
@@ -27,7 +29,7 @@ DEFAULT_READ_POLICY = {
 _FILTER_CHOICES = {'secondary': ('exclude', 'include'), 'supplementary': ('include', 'exclude'),
                    'duplicates': ('exclude', 'include'), 'chimeras': ('exclude', 'include'), 'unmapped': ('exclude',), 'strand': ('both',),
                    'uncalled': ('include', 'exclude'), 'qcfail': ('include', 'exclude'),
-                   'consensus_duplicates': ('include', 'exclude')}
+                   'consensus_duplicates': ('include', 'exclude'), 'consensus_nonspanning': ('include', 'exclude')}
 
 
 def resolve_read_policy(user: Optional[Mapping] = None) -> dict:
@@ -99,7 +101,8 @@ def filters_active(filters: Mapping) -> bool:
     ``consensus_duplicates`` (which acts in the consensus loaders only) off its default. FiberHMM 3.3.2's filtered-only
     behaviour (no-data calibration, filtering before deduplication, haplotypes, cache identity) keys on this."""
     filters = filters or {}
-    return any(filters.get(k, v) != v for k, v in DEFAULT_READ_POLICY['filters'].items() if k != 'consensus_duplicates')
+    from .read_filters import CONSENSUS_ONLY
+    return any(filters.get(k, v) != v for k, v in DEFAULT_READ_POLICY['filters'].items() if k not in CONSENSUS_ONLY)
 
 
 def passes(read, filters: Mapping) -> bool:
@@ -120,7 +123,8 @@ def passes(read, filters: Mapping) -> bool:
     return gate is None or gate.keeps(read)
 
 
-_NEW_KEYS = ('min_footprints', 'uncalled', 'min_fp_quality', 'signal', 'quality', 'qcfail', 'consensus_duplicates')
+_NEW_KEYS = ('min_footprints', 'uncalled', 'min_fp_quality', 'signal', 'quality', 'qcfail', 'consensus_duplicates',
+             'consensus_nonspanning')
 _BY_ID: Dict[int, tuple] = {}
 
 

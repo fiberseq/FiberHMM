@@ -149,25 +149,56 @@ def molecule_scalars(scan, module: str, columns: Sequence[str], mi: MoleculeInde
     return out
 
 
-def haplotypes_from_bams(scan, mi: MoleculeIndex, tag: str = 'HP', regions=None) -> np.ndarray:
+HAPLOTYPE_ADMISSION = ('consensus', 'read_policy')
+
+
+def _consensus_minimum_mapq(manifest) -> int:
+    """The consensus loaders' MAPQ floor in this scan (fp's and nfr's ``input.minimum_mapq``; the lowest when they
+    differ, 0 when neither module ran)."""
+    values = []
+    for name, block in (manifest.get('modules') or {}).items():
+        settings = block.get('settings') or {}
+        for scope in (settings.get('resolved'), settings.get('loader')):
+            if isinstance(scope, dict) and isinstance(scope.get('input'), dict):
+                values.append(int(scope['input'].get('minimum_mapq') or 0))
+    return min(values) if values else 0
+
+
+def haplotypes_from_bams(scan, mi: MoleculeIndex, tag: str = 'HP', regions=None, *,
+                         admission: str = 'consensus') -> np.ndarray:
     """Per-molecule haplotype from each dataset's input BAMs' ``tag`` (0 = unphased; molecules whose records disagree
-    are unphased). Records are matched by QNAME within the molecule's own dataset."""
+    are unphased). Records are matched by QNAME within the molecule's own dataset.
+
+    A scan without read-policy filters reads every record of the molecule (3.3.1). A filtered scan reads the records
+    that could give the molecule its evidence, by ``admission``:
+
+    * ``'consensus'`` (default): the consensus loaders' rule, which built the molecules: primary mapped records at
+      the loaders' MAPQ floor, duplicates unless ``consensus_duplicates`` excludes them, then the read-track filters;
+    * ``'read_policy'``: the read policy's own admission (``duplicates``, ``secondary``, ``supplementary``,
+      ``min_mapq``, ``chimeras``), then the read-track filters, as the browser's read track shows records."""
     import pysam
+    if admission not in HAPLOTYPE_ADMISSION:
+        raise ValueError(f'haplotypes_from_bams: admission must be one of {HAPLOTYPE_ADMISSION}')
     want = defaultdict(lambda: defaultdict(set))          # dataset -> qname -> molecules
     for i, qs in enumerate(mi.qnames):
         for q in qs:
             want[mi.dataset[i]][q].add(i)
     val: Dict[int, set] = defaultdict(set)
-    from fiberhmm.scan.reads import DEFAULT_READ_POLICY, passes, record_gate
+    from fiberhmm.inference.chimeras import is_marked_chimera
+    from fiberhmm.scan.reads import DEFAULT_READ_POLICY, filters_active, passes, record_gate
     filters = (scan.manifest.get('read_policy') or {}).get('filters') or {}
-    # the scan's admission rules too (duplicates, secondary, MAPQ...): only for filtered scans (below)
-    admission = {k: filters.get(k, v) for k, v in DEFAULT_READ_POLICY['filters'].items()
-                 if k in ('min_mapq', 'secondary', 'supplementary', 'duplicates', 'chimeras', 'unmapped')}
+    policy_keys = {k: filters.get(k, v) for k, v in DEFAULT_READ_POLICY['filters'].items()
+                   if k in ('min_mapq', 'secondary', 'supplementary', 'duplicates', 'chimeras', 'unmapped')}
+    loader_mapq = _consensus_minimum_mapq(scan.manifest)
 
-    def admitted(r):
-        return passes(r, admission)
-    from fiberhmm.scan.reads import filters_active
-    active = filters_active(filters)
+    def admitted(r, gate):
+        if admission == 'read_policy':
+            return passes(r, policy_keys) and (gate is None or gate.keeps(r))
+        if is_marked_chimera(r) or r.is_unmapped or r.is_secondary or r.is_supplementary:
+            return False
+        if r.mapping_quality < loader_mapq:
+            return False
+        return gate is None or gate.keeps_evidence(r)
     for ds in scan.manifest.get('datasets', []):
         wq = want.get(ds['dataset_id'])
         if not wq:
@@ -175,18 +206,16 @@ def haplotypes_from_bams(scan, mi: MoleculeIndex, tag: str = 'HP', regions=None)
         annotated = [dict(path=str(scan.path / f['path'])) for f in
                      scan.manifest.get('outputs', {}).get('annotated', []) if f['dataset_id'] == ds['dataset_id']]
         # The scan's read-track filters (3.3.1 keys and later): a record the scan left out gives no haplotype.
-        # Without them (gate None) every record of the molecule counts, as in 3.3.1.
+        # Without any filter every record of the molecule counts, as in 3.3.1.
         gate = record_gate(filters, [f['path'] for f in ds.get('files', [])])
+        filtered = filters_active(filters) or gate is not None
         for f in annotated or ds.get('files', []):
             with pysam.AlignmentFile(f['path']) as bam:
                 it = (bam.fetch(c, s, e) for c, s, e in regions) if regions is not None else [bam.fetch(until_eof=True)]
                 for chunk in it:
                     for r in chunk:
-                        if active and r.query_name in wq and not (
-                                admitted(r) and (gate is None or gate.keeps(r))):
+                        if filtered and r.query_name in wq and not admitted(r, gate):
                             continue
-                        if gate is not None and gate.consensus_duplicates == 'exclude' and r.is_duplicate:
-                            continue          # the molecules come from the consensus loaders, which left it out
                         for i in wq.get(r.query_name, ()):
                             val[i].add(r.get_tag(tag) if r.has_tag(tag) else 0)
     out = np.zeros(mi.n, dtype=object)
@@ -197,16 +226,18 @@ def haplotypes_from_bams(scan, mi: MoleculeIndex, tag: str = 'HP', regions=None)
 
 
 def molecule_table(scan, mi: MoleculeIndex, *, density: str = 'rho_read', haplotype_tag: Optional[str] = None,
-                   channel_of: Optional[Dict[int, str]] = None, regions=None, labels_tsv: Optional[str] = None):
+                   channel_of: Optional[Dict[int, str]] = None, regions=None, labels_tsv: Optional[str] = None,
+                   haplotype_admission: str = 'consensus'):
     """MoleculeTable with openness (nfr), density (nuc ``rho_read`` or ``lambda_acc``), channel, dataset and
     optional haplotype labels. ``labels_tsv``: extra labels, a TSV with a ``molecule`` column (and optionally
-    ``dataset_id``)."""
+    ``dataset_id``). ``haplotype_admission``: which records of a filtered scan give the haplotype
+    (``haplotypes_from_bams``' ``admission``)."""
     from fiberhmm.assoc.cooccur import MoleculeTable
     op = molecule_scalars(scan, 'nfr', ['openness'], mi, regions)['openness']
     dens = molecule_scalars(scan, 'nuc', [density], mi, regions)[density]
     labels = {'dataset': np.array(mi.dataset, dtype=object)}
     if haplotype_tag:
-        labels['haplotype'] = haplotypes_from_bams(scan, mi, haplotype_tag, regions)
+        labels['haplotype'] = haplotypes_from_bams(scan, mi, haplotype_tag, regions, admission=haplotype_admission)
     if labels_tsv:
         import csv
         with open(labels_tsv) as fh:

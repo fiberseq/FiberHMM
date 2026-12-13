@@ -426,7 +426,8 @@ class NucModule(ScanModuleBase):
         # run_unit, such as FiberBrowser's live nuc module, keeps 3.3.1's error).
         from fiberhmm.scan.reads import filters_active
         filtered = filters_active(filters)
-        no_data_ok = filtered and mode == 'no_data' and type(self).run_unit is NucModule.run_unit
+        emptied_by_filters = filtered or bool(getattr(inputs, 'input_filtered', False))
+        no_data_ok = emptied_by_filters and mode == 'no_data' and type(self).run_unit is NucModule.run_unit
         for ds in inputs.datasets:
             progress.report('nuc', f'calibrating {ds.dataset_id} ({settings["calibration"]}, {scope} windows)')
             with _RecordProbe(ds.paths, read_filter) as probe:

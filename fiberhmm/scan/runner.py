@@ -606,6 +606,10 @@ def run_units(datasets: Sequence[Mapping[str, Any]], units, *, modules: Sequence
             from .evidence import materialize_evidence
             datasets = materialize_evidence(datasets, evidence, out / WORK / '_evidence', cancel=cancel)
         signal_input = any(d.get('input_type') == 'signal-bam' for d in datasets)
+        from .signal import validate_spec
+        # This scan's own signal filters (the materialization's intent, never an input's historical receipts): a
+        # dataset they leave empty is no data, as for the read policy's filters.
+        signal_filtered = any(d.get('input_type') == 'signal-bam' and any(validate_spec(d).values()) for d in datasets)
         if signal_input:
             if not continue_run and any(p.name not in (LOCK,) for p in out.iterdir()) and evidence is None:
                 raise ScanRefused('signal output directory is not empty; use continue_run or a new directory')
@@ -621,7 +625,8 @@ def run_units(datasets: Sequence[Mapping[str, Any]], units, *, modules: Sequence
         annotate = default_annotate(units_info) if annotate is None else bool(annotate)
         return _run_locked(out, resolved, reference, contigs, units, units_info, mods, policy, annotate,
                            progress, cancel, cores, window_jobs, continue_run, registry, command, extend,
-                           prepared_evidence=evidence is not None or signal_input, unit_surveys=unit_surveys)
+                           prepared_evidence=evidence is not None or signal_input, unit_surveys=unit_surveys,
+                           signal_filtered=signal_filtered)
     finally:
         lock.release()
 
@@ -720,7 +725,7 @@ def _key_view(manifest, key):
 
 def _run_locked(out, resolved, reference, contigs, units, units_info, mods, policy, annotate, progress, cancel,
                 cores, window_jobs, continue_run, registry, command, extend=False, prepared_evidence=False,
-                unit_surveys=None) -> dict:
+                unit_surveys=None, signal_filtered=False) -> dict:
     started = time.monotonic()
     # Calibration (dataset-level, before any unit): nuc only in v1.
     cal_shas: Dict[str, Optional[str]] = {}
@@ -728,7 +733,7 @@ def _run_locked(out, resolved, reference, contigs, units, units_info, mods, poli
     calibration_seconds = {}
     # A dataset the filters leave empty is no data, not an error: the scan and its other modules go on.
     inputs = ScanInputs(datasets=resolved, read_policy=policy, reference=reference, plan=units, cores=cores,
-                        empty_calibration='no_data')
+                        empty_calibration='no_data', input_filtered=bool(signal_filtered))
     pre = _manifest_core(resolved, contigs, units, units_info, mods, policy, {})
     base = base_key(pre['reference']['contigs_sha256'], resolved, policy)
     _check_continue(out, pre, continue_run, base, extend, prepared_evidence)

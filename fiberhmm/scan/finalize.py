@@ -496,10 +496,18 @@ def _annotate_read(read, entries, owned, filtered=False):
     if filtered and read.has_tag('MA') and read.has_tag('Ma'):
         from fiberhmm.scan.read_filters import ma_tag_is_spec
         if not ma_tag_is_spec(str(read.get_tag('MA'))):
-            # Under read-policy filters the modules read the Ma beside an MA FiberHMM cannot parse, so they may have
-            # marks for the record (or an older scan's groups to remove from an MA nothing can rewrite): it keeps its
-            # tags and gets no scan group, as a legacy record out of scope. (Unfiltered scans are 3.3.1's.)
-            return -1 if entries else 0
+            # Under read-policy filters the modules read the Ma beside an MA FiberHMM cannot parse (the gate's
+            # normalize): the annotated record carries what they read, so its marks land and every reader of the
+            # annotated BAM can parse it. The unusable MA/AQ/AN give way to the Ma, whose groups move into the
+            # written MA. A record that still cannot be annotated keeps its tags. (Unfiltered scans are 3.3.1's.)
+            from fiberhmm.io.ma_tags import replace_read_tags
+            saved = [(t, v) if c in (None, 'B') else (t, v, c) for t, v, c in read.get_tags(with_value_type=True)]
+            replace_read_tags(read, {t: None for t in ('MA', 'AQ', 'AN') if read.has_tag(t)})
+            try:
+                return _annotate_read_inner(read, entries, owned)
+            except (LegacyScopeError, ValueError, TypeError, OverflowError):
+                read.set_tags(saved)
+                return -1
     try:
         return _annotate_read_inner(read, entries, owned)
     except LegacyScopeError:

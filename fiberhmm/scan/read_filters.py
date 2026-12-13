@@ -13,6 +13,8 @@ same records. The scan read policy's ``filters`` carry them (``fiberhmm.scan.rea
 * ``consensus_duplicates`` (3.3.2, opt-in): ``'exclude'`` drops duplicate records (FLAG 0x400) in the consensus
   loaders too (fp and nfr's evidence, ``load_bam_payload``, the sampling scan), which admit them by default; the
   other readers follow the ``duplicates`` key, which excludes them by default.
+* ``consensus_nonspanning`` (3.3.2, opt-in): ``'exclude'`` keeps only records covering the whole region a consensus
+  load reads (FiberBrowser's Spanning reads only, as its Find classes cohort reads it), in the consensus loaders only.
 
 Every key is absent at its default, so a default read policy, its scan key and its manifest are 3.3.1's.
 
@@ -30,7 +32,9 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 # ------------------------------------------------------------------ policy keys
 FILTER_DEFAULTS = {'min_footprints': 0, 'uncalled': 'include', 'min_fp_quality': 0, 'signal': {}, 'quality': [],
-                   'qcfail': 'include', 'consensus_duplicates': 'include'}
+                   'qcfail': 'include', 'consensus_duplicates': 'include', 'consensus_nonspanning': 'include'}
+#: Keys that act in the consensus loaders only (``keeps_evidence``): alone they leave every other reader as it is.
+CONSENSUS_ONLY = ('consensus_duplicates', 'consensus_nonspanning')
 SIGNAL_KEYS = ('hideBackground', 'excludeUnscored', 'requireDetectable', 'requireStructure')
 
 
@@ -54,7 +58,7 @@ def normalize_filters(filters: Mapping) -> dict:
     if uncalled not in ('include', 'exclude'):
         raise ValueError("read_policy.filters.uncalled must be one of ('include', 'exclude')")
     out['uncalled'] = uncalled
-    for key in ('qcfail', 'consensus_duplicates'):
+    for key in ('qcfail', 'consensus_duplicates', 'consensus_nonspanning'):
         value = filters.get(key, 'include')
         if value not in ('include', 'exclude'):
             raise ValueError(f"read_policy.filters.{key} must be one of ('include', 'exclude')")
@@ -919,6 +923,11 @@ def _drop_incompatible_sections(read, tags) -> None:
         cursor += n_bytes
         slot += n_slots
     out_aq.extend(aq[cursor:])
+    if _ma_has_call_group(ma) and not _ma_has_call_group(';'.join(new_pieces)):
+        # Every non-empty call section is an incompatible repeat: without it the MA would stop being the record's
+        # calls and every reader would fall back to its legacy tags. FiberBrowser reads the MA's (empty) groups, so
+        # the record stays as it is (Codex E4).
+        return
     updates = {ma_tag: (';'.join(new_pieces), 'Z')}
     if read.has_tag(aq_tag):
         updates[aq_tag] = (_qual_array(out_aq, read, aq_tag), None) if out_aq else None
@@ -984,6 +993,10 @@ class RecordGate:
         self.quality = f['quality']
         self.qcfail = f['qcfail']
         self.consensus_duplicates = f['consensus_duplicates']
+        self.consensus_nonspanning = f['consensus_nonspanning']
+        #: The region a consensus load reads (``with_span``): with ``consensus_nonspanning`` 'exclude', a record
+        #: must cover all of it to be evidence. None: no region (the key then leaves records alone).
+        self.span: Optional[Tuple[int, int]] = None
         self.paths = [str(p) for p in paths]
         self.call_rule = self.min_footprints > 0 or self.uncalled == 'exclude' or self.min_fp_quality > 0
         self._headers: Dict[int, tuple] = {}
@@ -996,7 +1009,8 @@ class RecordGate:
         """The gate's filters that differ from their defaults, canonical (what evidence provenance records)."""
         values = dict(min_footprints=self.min_footprints, uncalled=self.uncalled, min_fp_quality=self.min_fp_quality,
                       signal=self.signal, quality=self.quality, qcfail=self.qcfail,
-                      consensus_duplicates=self.consensus_duplicates)
+                      consensus_duplicates=self.consensus_duplicates,
+                      consensus_nonspanning=self.consensus_nonspanning)
         return copy.deepcopy({k: v for k, v in values.items() if v != FILTER_DEFAULTS[k]})
 
     @property
@@ -1004,11 +1018,12 @@ class RecordGate:
         """Whether the gate applies any read-track filter. ``consensus_duplicates`` alone acts only in the consensus
         loaders (``keeps_evidence``): it does not switch on the read track's way of reading records (``normalize``,
         the nuc module's no-data datasets), and neither does a gate built with every key at its default."""
-        return any(k != 'consensus_duplicates' for k in self.receipt())
+        return any(k not in CONSENSUS_ONLY for k in self.receipt())
 
     @property
     def filters_records(self) -> bool:
-        return self.call_rule or bool(self.signal) or self.qcfail == 'exclude' or self.consensus_duplicates == 'exclude'
+        return self.call_rule or bool(self.signal) or self.qcfail == 'exclude' or \
+            self.consensus_duplicates == 'exclude' or self.consensus_nonspanning == 'exclude'
 
     @property
     def transforms(self) -> bool:
@@ -1077,7 +1092,19 @@ class RecordGate:
         away (``quality_emptied``) is no evidence either."""
         if self.consensus_duplicates == 'exclude' and read.is_duplicate:
             return False
+        if self.consensus_nonspanning == 'exclude' and self.span is not None and (
+                read.reference_start > self.span[0] or (read.reference_end or read.reference_start) < self.span[1]):
+            return False          # Spanning reads only (FiberBrowser's Find classes cohort, audit 63 B-H8)
         return self.keeps(read)
+
+    def with_span(self, start: int, end: int) -> 'RecordGate':
+        """This gate for a consensus load of ``[start, end)`` (the region ``consensus_nonspanning`` asks records to
+        cover); the gate itself when the key is at its default."""
+        if self.consensus_nonspanning != 'exclude':
+            return self
+        out = copy.copy(self)
+        out.span = (int(start), int(end))
+        return out
 
     def _fire_file(self, header, path=None) -> bool:
         if path is None:
@@ -1158,14 +1185,28 @@ class RecordGate:
             ctx['legacy'] = legacy_frame(read.header)
         opts = dict(legacy=ctx['legacy'], group_frame=ctx['frame'], hide_terminal_gaps=True,
                     terminal_gap_threshold=TERMINAL_GAP_THRESHOLD, short_terminal_footprint_bp=SHORT_TERMINAL_FOOTPRINT_BP,
-                    molecular_layers=frozenset())
+                    molecular_layers=frozenset(), ma_call_rule=True)
         lo, hi = int(read.reference_start), int(read.reference_end)
         try:
             # tiles of the record's own calls, and none once the policy's footprint floor and nq gate apply
-            return not _record_tiles(read, lo, hi, nq_gate=floor, min_fp_quality=self.min_fp_quality, **opts) and \
-                bool(_record_tiles(read, lo, hi, nq_gate=0, min_fp_quality=0, **opts))
+            if _record_tiles(read, lo, hi, nq_gate=floor, min_fp_quality=self.min_fp_quality, **opts):
+                return False
+            if _record_tiles(read, lo, hi, nq_gate=0, min_fp_quality=0, **opts):
+                return True
+            # No row either way (the terminal-gap rule takes a lone call's row too): the gate empties the record
+            # when it removes every footprint call the record has (Codex E4, A-H6).
+            return self._gates_every_call(read, ctx)
         except Exception:
             return False
+
+    def _gates_every_call(self, read, ctx) -> bool:
+        before = footprint_call_count(read, ctx['frame'], ctx['legacy'])
+        if before <= 0:
+            return False
+        import pysam
+        gated = pysam.AlignedSegment.fromstring(read.to_string(), read.header)
+        self.transform(gated)
+        return footprint_call_count(gated, ctx['frame'], ctx['legacy']) == 0
 
     def normalize(self, read) -> None:
         """Make a gated record's MA what FiberBrowser's read track reads, in place (after the record's identity is

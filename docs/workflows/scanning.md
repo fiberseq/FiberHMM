@@ -242,6 +242,11 @@ the records the browser shows (FiberBrowser sends them with every scan):
   `load_bam_payload` with a `record_gate`), which admit them by default.
   `peaks`, `nuc` and the callable territory follow `duplicates`, which
   excludes them by default. It cannot be combined with `duplicates: include`.
+- `consensus_nonspanning` (`include` or `exclude`, default `include`;
+  FiberHMM 3.3.2): `exclude` keeps only records that cover the whole region a
+  consensus load reads (a scan unit, or the region given to
+  `load_bam_payload`), as FiberBrowser's Spanning reads only does for Find
+  classes. It acts in the consensus loaders only.
 
 QC-fail and supplementary records are exempt from the first three. Every
 module (`fp`, `nfr`, `peaks`, `nuc`) and calibration reads through them. At
@@ -256,26 +261,43 @@ Under any of these filters, FiberHMM 3.3.2 also:
 - reads the record's `MA` as the read track does: an `MA` FiberHMM cannot
   parse gives way to an `Ma` beside it, and a repeated `nuc` or `msp` section
   with another quality spec (which the read track ignores) is left out, with
-  its `AQ` bytes and `AN` names;
+  its `AQ` bytes and `AN` names, unless it holds the record's only calls (the
+  read track then reads the `MA`'s empty groups, and so does the scan). An
+  `MA` whose call groups are all empty leaves `peaks` to the legacy calls, as
+  the read track's rows and Min footprints count do;
+- writes such a record to the annotated BAM as the modules read it: the
+  unparsable `MA` gives way to the `Ma`, whose groups move into the written
+  `MA` beside the scan's marks;
 - leaves a footprint the `nq` gate removes as a hole: the stretch it covered
   is unmeasured, never an accessible tile. A record whose every tile the gate
   takes away gives no row, no callable coverage and no consensus evidence
-  (the read track draws no row for it);
+  (the read track draws no row for it), and so does a record whose every
+  footprint call the gate removes. With truncated `nq` (fewer qualities than
+  calls), the gate applies to every call, as the read track's does;
 - treats a dataset the filters leave without calibration molecules as no
   data: `nuc` records it under `no_data` in its calibration record and reads
   no molecule of it (its columns in pooled tables are empty), and the other
-  datasets and modules go on. Without filters, an empty dataset still stops
-  the scan. Python callers of a module's
+  datasets and modules go on. The signal filters of a `signal-bam` input
+  count too. Without filters, an empty dataset still stops the scan. Python callers of a module's
   `calibrate` choose with `ScanInputs(..., empty_calibration='no_data')`; the
   default, `'error'`, keeps FiberHMM 3.3.1's error.
 
 `--continue` and extending refuse a scan made under filters by an earlier
 FiberHMM (its filters read some records differently); write a new scan.
-`consensus_duplicates` acts where the consensus loaders' molecules are read:
-the loaders leave duplicates out (and replay each file on its own), and
-`fiberhmm-assoc` takes no haplotype from a duplicate they left out. On its own
-it changes nothing else: peaks, the survey and nuc read records as without
-filters.
+`consensus_duplicates` and `consensus_nonspanning` act where the consensus
+loaders' molecules are read: the loaders leave those records out (and replay
+each file on its own). On their own they change nothing else: peaks, the
+survey and nuc read records as without filters.
+
+In a filtered scan, `fiberhmm-assoc` takes a molecule's haplotype only from
+the records the consensus loaders could have read it from: primary mapped
+records at the loaders' MAPQ floor (`input.minimum_mapq`), duplicates unless
+`consensus_duplicates` leaves them out, then the read-track filters. Python
+callers can take the read policy's own admission instead (`duplicates`,
+`supplementary`, `min_mapq` and the rest, as the read track shows records)
+with `haplotypes_from_bams(..., admission='read_policy')` or
+`molecule_table(..., haplotype_admission='read_policy')`. Unfiltered scans
+read every record of the molecule, as FiberHMM 3.3.1 did.
 
 ### What the filters leave as they are
 

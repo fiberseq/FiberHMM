@@ -146,6 +146,9 @@ def load_bam_payload(datasets, region, options=None, progress=None, *, loader_sa
     """
     from .parameters import parse_options
     options=options or parse_options({'cr':{'engine':STAGED_MODE}})
+    if record_gate is not None and hasattr(record_gate,'with_span'):
+        # consensus_nonspanning: records must cover the loaded region (a no-op at the key's default)
+        record_gate=record_gate.with_span(region['start'],region['end'])
     if options['cr'].engine not in STAGED_LIKE:
         raise ValueError('Shared BAM preparation requires staged_native_families or lattice_recaller options')
     rows={};chemistry_records={}
