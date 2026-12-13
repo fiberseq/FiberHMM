@@ -789,3 +789,82 @@ def test_fire_scores_match_on_the_reference_and_only_whole_legacy_streams(tmp_pa
     r = _records(path)['d']
     record_gate({'quality': [{'layer': 'fire', 'quality_name': 'aq', 'min_value': 230}]}, [path]).transform(r, path)
     assert r.get_tag('MA').startswith('1000;nuc.Q:1-147;msp.:;')
+
+
+# ------------------------------------------------------------------ 3.3.1 golden: FiberHMM never filters by default
+GOLDEN_331 = __import__('pathlib').Path(__file__).parent / 'data' / 'scan_default_golden_331.json'
+
+
+def _same_value(got, want, path=''):
+    """Equal JSON values, floats within 1e-9 relative and tab-separated table lines field by field (other
+    numpy/scipy builds round in the last bits). Returns the first differing path, or None."""
+    if isinstance(want, dict) and isinstance(got, dict):
+        if set(got) != set(want):
+            return f'{path}: keys {sorted(set(got) ^ set(want))}'
+        for k in want:
+            bad = _same_value(got[k], want[k], f'{path}/{k}')
+            if bad:
+                return bad
+        return None
+    if isinstance(want, list) and isinstance(got, list):
+        if len(got) != len(want):
+            return f'{path}: {len(got)} items, golden {len(want)}'
+        for i, (g, w) in enumerate(zip(got, want)):
+            bad = _same_value(g, w, f'{path}/{i}')
+            if bad:
+                return bad
+        return None
+    if isinstance(want, str) and isinstance(got, str):
+        gf, wf = got.split('\t'), want.split('\t')
+        ok = len(gf) == len(wf) and all(_same_field(a, b) for a, b in zip(gf, wf))
+        return None if ok else f'{path}: {got[:200]!r} != {want[:200]!r}'
+    if isinstance(want, float) or isinstance(got, float):
+        try:
+            return None if math.isclose(float(got), float(want), rel_tol=1e-9, abs_tol=1e-12) else f'{path}: {got} != {want}'
+        except (TypeError, ValueError):
+            return f'{path}: {got!r} != {want!r}'
+    return None if got == want else f'{path}: {got!r} != {want!r}'
+
+
+def _without_digests(value):
+    """A manifest without the byte digests of its tables and calibration records and without the scan ID (which
+    digests the calibration record): what other numpy builds may change in the last bit of a float."""
+    if isinstance(value, dict):
+        return {k: _without_digests(v) for k, v in value.items() if k not in ('sha256', 'digest', 'scan_id')}
+    if isinstance(value, list):
+        return [_without_digests(v) for v in value]
+    return value
+
+
+@pytest.mark.parametrize('explicit', [False, True], ids=['no_policy', 'explicit_defaults'])
+def test_defaults_equal_331(tmp_path, explicit):
+    """FiberHMM never filters by default: with no read policy, or with every filter key given at its default, the
+    scans (manifest, scan key, calibration records, tables, annotated BAMs) and the consensus loader give exactly
+    what 3.3.1 gave (tests/golden331.py wrote the golden at 3.3.1)."""
+    import sys
+    sys.path.insert(0, str(GOLDEN_331.parent.parent))
+    from golden331 import capture
+    from fiberhmm.scan.read_filters import FILTER_DEFAULTS
+    golden = json.loads(GOLDEN_331.read_text())
+    got = capture(tmp_path / 'g', explicit_filters=dict(FILTER_DEFAULTS, min_mapq=0, duplicates='exclude',
+                                                       chimeras='exclude') if explicit else None)
+    for name in ('fh321_ft13', 'fh300', 'locus_variant', 'edge', 'edge_ma', 'edge_repeat'):
+        g, w = got[name], golden[name]
+        assert _same_value(g['tables'], w['tables'], name) is None
+        assert _same_value(g['calibration'], w['calibration'], name) is None
+        assert g['scan_key']['base'] == w['scan_key']['base'], name
+        assert g['scan_key']['read_policy'] == w['scan_key']['read_policy'] == w['manifest']['read_policy'], name
+        assert g['manifest']['read_policy'] == w['manifest']['read_policy'], name
+        assert _same_value(_without_digests(g['manifest']), _without_digests(w['manifest']), name) is None
+        assert g['annotated'] == w['annotated'], name
+        if g['calibration'] == w['calibration']:
+            # the same calibration bytes: the same scan ID and manifest, byte for byte
+            assert g['scan_id'] == w['scan_id'], name
+            assert g['manifest']['modules'] == w['manifest']['modules'], name
+    for name in ('consensus', 'consensus_edge'):
+        for load, want in golden[name].items():
+            have = dict(got[name][load])
+            if 'sha256_exact' in want:
+                have.pop('sha256_exact')            # informational: floats compare to 6 significant digits
+                want = {k: v for k, v in want.items() if k != 'sha256_exact'}
+            assert have == want, (name, load)
