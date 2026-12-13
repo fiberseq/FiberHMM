@@ -262,7 +262,9 @@ Under any of these filters, FiberHMM 3.3.2 also:
 - treats a dataset the filters leave without calibration molecules as no
   data: `nuc` records it under `no_data` in its calibration record and writes
   nothing for it, and the other datasets and modules go on. Without filters, an
-  empty dataset still stops the scan.
+  empty dataset still stops the scan. Python callers of a module's
+  `calibrate` choose with `ScanInputs(..., empty_calibration='no_data')`; the
+  default, `'error'`, keeps FiberHMM 3.3.1's error.
 
 ### What the filters leave as they are
 

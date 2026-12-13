@@ -93,6 +93,10 @@ class ScanInputs:
     reference: Mapping[str, int]
     plan: Tuple[ScanUnit, ...]
     cores: int = 1
+    #: A dataset the read-track filters leave nothing to calibrate on: 'error' (3.3.1: the module raises) or
+    #: 'no_data' (FiberHMM 3.3.2: the module records the dataset under ``no_data`` and gives it no output). Scans
+    #: run with 'no_data'; direct callers of ``calibrate`` choose. Without filters an empty dataset always raises.
+    empty_calibration: str = 'error'
 
 
 class Progress(Protocol):

@@ -472,3 +472,24 @@ def test_a_qcfail_supplementary_is_no_anchor_under_the_qcfail_key(tmp_path):
     with pysam.AlignmentFile(path) as bam:
         rows = compact_rows(bam, 'chrT', 0, 20_000, row_rule='view', record_gate=gate)
     assert len(rows) == 1
+
+
+def test_direct_calibrate_keeps_the_331_error_unless_asked(tmp_path, edge):
+    """ScanInputs.empty_calibration: 'error' (default, what a 3.3.1 caller such as FiberBrowser 3.1.3's live nuc
+    panel expects) raises; 'no_data' records the dataset as no data. fiberhmm-scan uses 'no_data'."""
+    from fiberhmm.scan.modules.nuc import NucModule
+    from fiberhmm.scan.types import Dataset, ScanInputs
+    from fiberhmm.scan.reads import resolve_read_policy
+    mod = NucModule()
+    settings = mod.resolve({})
+    policy = resolve_read_policy({'filters': {'min_footprints': 1000, 'qcfail': 'exclude'}})
+    ds = Dataset('x', 0, 'ddda', (edge['first'],), ())
+
+    class P:
+        def report(self, *a, **k):
+            pass
+    with pytest.raises(ValueError, match='no records passing'):
+        mod.calibrate(ScanInputs((ds,), policy, {'chr1': 6000}, ()), (), settings, tmp_path, P())
+    cal = mod.calibrate(ScanInputs((ds,), policy, {'chr1': 6000}, (), empty_calibration='no_data'), (), settings,
+                        tmp_path, P())
+    assert 'x' in cal['no_data']

@@ -698,7 +698,9 @@ def _run_locked(out, resolved, reference, contigs, units, units_info, mods, poli
     cal_shas: Dict[str, Optional[str]] = {}
     calibrations: Dict[str, Optional[dict]] = {}
     calibration_seconds = {}
-    inputs = ScanInputs(datasets=resolved, read_policy=policy, reference=reference, plan=units, cores=cores)
+    # A dataset the filters leave empty is no data, not an error: the scan and its other modules go on.
+    inputs = ScanInputs(datasets=resolved, read_policy=policy, reference=reference, plan=units, cores=cores,
+                        empty_calibration='no_data')
     pre = _manifest_core(resolved, contigs, units, units_info, mods, policy, {})
     base = base_key(pre['reference']['contigs_sha256'], resolved, policy)
     _check_continue(out, pre, continue_run, base, extend, prepared_evidence)

@@ -409,12 +409,17 @@ class NucModule(ScanModuleBase):
         def no_data(ds, reason):
             # The read-track filters leave the dataset nothing to calibrate on: real data, not an error. The
             # dataset gets no nuc output (``no_data``) and the other datasets and modules go on. Without filters
-            # (gate None) an empty dataset still stops the scan, as in 3.3.1.
-            if gate is None:
+            # (gate None) an empty dataset still stops the scan, as in 3.3.1; so does any empty dataset for a caller
+            # that asks for 3.3.1's error (inputs.empty_calibration 'error', the default outside fiberhmm-scan).
+            if not no_data_ok:
                 raise ValueError(reason)
             progress.report('nuc', f'{ds.dataset_id}: no nuc output ({reason})')
             out.setdefault('no_data', {})[ds.dataset_id] = reason
         from fiberhmm.nuc.thinning import NoCalibrationMolecules
+        mode = getattr(inputs, 'empty_calibration', 'error')
+        if mode not in ('error', 'no_data'):
+            raise ValueError("ScanInputs.empty_calibration must be 'error' or 'no_data'")
+        no_data_ok = gate is not None and mode == 'no_data'
         for ds in inputs.datasets:
             progress.report('nuc', f'calibrating {ds.dataset_id} ({settings["calibration"]}, {scope} windows)')
             with _RecordProbe(ds.paths, read_filter) as probe:
@@ -440,7 +445,7 @@ class NucModule(ScanModuleBase):
                                          cores=max(1, int(inputs.cores)), regions=regions,
                                          read_filter=read_filter, filter_before_dedup=gate is not None)
                 except NoCalibrationMolecules:
-                    if gate is None:
+                    if not no_data_ok:
                         raise
                     out['regions'].pop(ds.dataset_id, None)
                     no_data(ds, f'nuc: no usable molecules in the calibration sample of {ds.dataset_id}')
