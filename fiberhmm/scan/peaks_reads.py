@@ -956,6 +956,8 @@ def compact_rows(bam, chrom, region_start, region_end, *, legacy_frame_value=Non
                 continue          # its neutral tile measures nothing once the gate removes its every call
             # The MA the read track reads (an unusable MA gives way to the Ma beside it), as the gate counted it.
             record_gate.normalize(read)
+            if record_gate.active and not read_has_footprint_calls(read):
+                continue          # the read track's tags carry no call: an uncalled record (Codex E6)
             # Quality gates: FiberBrowser tiles a read from its unfiltered calls and then drops the footprints
             # below its nq gate (nq_gate below); its other gates act on layers, which peaks does not read.
         if row_rule == 'records':

@@ -263,11 +263,13 @@ Under any of these filters, FiberHMM 3.3.2 also:
   with another quality spec (which the read track ignores) is left out, with
   its `AQ` bytes and `AN` names. A record whose only calls sit in such
   sections has no usable call and is left out. An `MA` whose call groups are
-  all empty leaves `peaks` to the legacy calls, as the read track's rows and
-  Min footprints count do;
+  all empty leaves every reader to the legacy calls (its empty sections are
+  left out), as the read track's rows and Min footprints count do;
 - writes such a record to the annotated BAM as the modules read it: the
-  unparsable `MA` gives way to the `Ma`, whose groups move into the written
-  `MA` beside the scan's marks;
+  unparsable `MA` gives way to a usable `Ma`, whose groups move into the
+  written `MA` beside the scan's marks, and repeated sections with another
+  quality spec are left out (a record normalizing cannot help keeps its
+  tags);
 - leaves a footprint the `nq` gate removes as a hole: the stretch it covered
   is unmeasured, never an accessible tile. A record whose every tile the gate
   takes away gives no row, no callable coverage and no consensus evidence
@@ -293,8 +295,10 @@ survey and nuc read records as without filters.
 
 In a filtered scan, `fiberhmm-assoc` takes a molecule's haplotype only from
 the records the consensus loaders could have read it from: primary mapped
-records at the loaders' MAPQ floor (`input.minimum_mapq`), duplicates unless
-`consensus_duplicates` leaves them out, then the read-track filters. Python
+records at the loaders' MAPQ floor (`input.minimum_mapq`) that overlap one
+of the scan's units (cover it, under `consensus_nonspanning: exclude`),
+duplicates unless `consensus_duplicates` leaves them out, then the
+read-track filters. Python
 callers can take the read policy's own admission instead (`duplicates`,
 `supplementary`, `min_mapq` and the rest, as the read track shows records)
 with `haplotypes_from_bams(..., admission='read_policy')` or

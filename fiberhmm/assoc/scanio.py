@@ -171,7 +171,10 @@ def _consensus_minimum_mapq(manifest) -> int:
 
 
 def _unit_spans(scan):
-    """chrom -> sorted [(start, end)] of the scan's units (the regions its consensus loads read)."""
+    """chrom -> sorted [(start, end)] of the scan's units (the regions its consensus loads read); None for a scan
+    object without a units table (then no record is left out for its position)."""
+    if not callable(getattr(scan, 'has', None)) or not scan.has('units.tsv.bgz'):
+        return None
     spans = defaultdict(list)
     for u in _rows(scan, 'units.tsv.bgz'):
         spans[u['chrom']].append((int(u['start']), int(u['end'])))
@@ -187,8 +190,8 @@ def haplotypes_from_bams(scan, mi: MoleculeIndex, tag: str = 'HP', regions=None,
     that could give the molecule its evidence, by ``admission``:
 
     * ``'consensus'`` (default): the consensus loaders' rule, which built the molecules: primary mapped records at
-      the loaders' MAPQ floor, duplicates unless ``consensus_duplicates`` excludes them, only records covering one of
-      the scan's units when ``consensus_nonspanning`` excludes the rest, then the read-track filters;
+      the loaders' MAPQ floor, overlapping one of the scan's units (covering it when ``consensus_nonspanning``
+      excludes the rest), duplicates unless ``consensus_duplicates`` excludes them, then the read-track filters;
     * ``'read_policy'``: the read policy's own admission (``duplicates``, ``secondary``, ``supplementary``,
       ``min_mapq``, ``chimeras``), then the read-track filters, as the browser's read track shows records."""
     import pysam
@@ -205,12 +208,19 @@ def haplotypes_from_bams(scan, mi: MoleculeIndex, tag: str = 'HP', regions=None,
     policy_keys = {k: filters.get(k, v) for k, v in DEFAULT_READ_POLICY['filters'].items()
                    if k in ('min_mapq', 'secondary', 'supplementary', 'duplicates', 'chimeras', 'unmapped')}
     loader_mapq = _consensus_minimum_mapq(scan.manifest)
-    spanning = filters.get('consensus_nonspanning') == 'exclude' and admission == 'consensus'
-    unit_spans = _unit_spans(scan) if spanning else {}
+    spanning = filters.get('consensus_nonspanning') == 'exclude'
+    unit_spans = _unit_spans(scan) if admission == 'consensus' else {}
 
-    def covers_a_unit(r):
+    def in_a_load(r):
+        # the scan's consensus loads read its units: a record overlapping one (covering it, with
+        # consensus_nonspanning 'exclude')
+        if unit_spans is None:
+            return True
         a, b = r.reference_start, r.reference_end or r.reference_start
-        return any(a <= s and b >= e for s, e in unit_spans.get(r.reference_name, ()))
+        for s, e in unit_spans.get(r.reference_name, ()):
+            if (a <= s and b >= e) if spanning else (a < e and b > s):
+                return True
+        return False
 
     def admitted(r, gate):
         if admission == 'read_policy':
@@ -219,7 +229,7 @@ def haplotypes_from_bams(scan, mi: MoleculeIndex, tag: str = 'HP', regions=None,
             return False
         if r.mapping_quality < loader_mapq:
             return False
-        if spanning and not covers_a_unit(r):
+        if not in_a_load(r):
             return False
         return gate is None or gate.keeps_evidence(r)
     for ds in scan.manifest.get('datasets', []):

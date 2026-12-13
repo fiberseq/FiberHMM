@@ -1301,3 +1301,115 @@ def test_one_datasets_signal_filters_never_excuse_another_empty_dataset(tmp_path
              dict(dataset_id='e', paths=[str(empty)])]
     with pytest.raises(Exception, match='no records passing the read policy for e'):
         run_units(specs, units, modules=['nuc'], out=tmp_path / 'scan', annotate=False, cores=1)
+
+
+# ------------------------------------------------------------------ Codex E6 follow-ups
+def test_emptiness_reads_legacy_nucleosomes_beside_ma_msps(tmp_path):
+    """Codex E6 (A-H6): a hard-clipped supplementary whose MA holds only MSPs and whose one legacy nucleosome the
+    gate removes measures nothing (no row, no callable coverage)."""
+    from fiberhmm.scan.peaks_reads import compact_rows
+    tags = {'MA': '1000;msp.:1-100,248-753', 'ns': [100], 'nl': [147], 'nq': [20]}
+    path = _bam(tmp_path / 's.bam', [('s', 0x800, '100H1000M', 100, tags)])
+    gate = record_gate(NQ100, [path])
+    assert gate.quality_emptied(_records(path)['s'])
+    with pysam.AlignmentFile(path) as bam:
+        assert compact_rows(bam, 'chrT', 0, 20_000, row_rule='records', record_gate=gate) == []
+
+
+def test_emptiness_needs_no_fire_verdict(tmp_path):
+    """Codex E6: two files with one header but different FIRE verdicts, an nq gate and a FIRE gate. Emptiness reads
+    only the nucleosome gates, so the ambiguity (which only MSP gating needs to resolve) cannot hide it."""
+    from fiberhmm.scan.read_filters import RecordGate
+    tags = {'MA': '1000;nuc.Q:101-147;msp.Q:248-753', 'AQ': [20, 246]}
+    a = _bam(tmp_path / 'a.bam', [('s', 0x800, '100H1000M', 100, tags)])
+    b = _bam(tmp_path / 'b.bam', [('s', 0x800, '100H1000M', 100, tags)])
+    gate = RecordGate(dict(quality=[{'layer': 'nuc', 'quality_name': 'nq', 'min_value': 100},
+                                    {'layer': 'fire', 'quality_name': 'aq', 'min_value': 230}]), [a, b])
+    gate._fire_file = lambda header, path=None: (_ for _ in ()).throw(ValueError('ambiguous'))
+    assert gate.quality_emptied(_records(a)['s'])
+
+
+def test_peaks_skips_a_record_left_uncalled_by_normalizing(tmp_path):
+    """Codex E6: an unparsable MA beside an Ma with no calls is an uncalled record for the read track: no row (3.3.1
+    gave none either)."""
+    from fiberhmm.scan.peaks_reads import compact_rows
+    path = _bam(tmp_path / 'u.bam', [('r', 0, '1000M', 100, {'MA': '1000;nuc.Q:401-200;bad', 'AQ': [20],
+                                                             'Ma': '1000;nuc.Q:'})])
+    for filters in (NQ100, {'qcfail': 'exclude'}):
+        with pysam.AlignmentFile(path) as bam:
+            assert compact_rows(bam, 'chrT', 0, 20_000, row_rule='records',
+                                record_gate=record_gate(filters, [path])) == [], filters
+
+
+def test_an_ignored_lowercase_tag_never_vetoes_the_uppercase_calls(tmp_path):
+    path = _bam(tmp_path / 'v.bam', [('r', 0, '1000M', 100, {'MA': '1000;nuc.Q:101-147,501-147', 'AQ': [200, 200],
+                                                             'Ma': '1000;nuc.Q:;nuc.QQ:301-147', 'Aq': [20, 20]})])
+    assert record_gate({'qcfail': 'exclude'}, [path]).keeps(_records(path)['r'])
+
+
+def test_haplotypes_ignore_records_outside_the_scans_units(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from fiberhmm.assoc import scanio
+    path = _bam(tmp_path / 'h.bam', [('x', 0, '1000M', 100, {'HP': 1, 'MA': '1000;nuc.:101-147'}),
+                                     ('x', 0, '1000M', 5000, {'HP': 2, 'MA': '1000;nuc.:101-147'})])
+    mi = scanio.MoleculeIndex()
+    mi.add('mol', 'x', 'x')
+    monkeypatch.setattr(scanio, '_unit_spans', lambda scan: {'chrT': [(200, 700)]})
+    scan = SimpleNamespace(path=tmp_path, manifest=dict(
+        read_policy=resolve_read_policy({'filters': {'qcfail': 'exclude'}}), outputs={},
+        datasets=[dict(dataset_id='x', files=[dict(path=path)])]))
+    assert scanio.haplotypes_from_bams(scan, mi)[0] == 1
+    assert scanio.haplotypes_from_bams(scan, mi, admission='read_policy')[0] == 0
+
+
+def test_filtered_annotation_normalizes_incompatible_sections(tmp_path):
+    """Codex E6: MA with a repeated nuc section of another spec (and too few AQ bytes for it): the modules read the
+    first section; annotation writes the record normalized instead of aborting."""
+    from fiberhmm.scan.finalize import _annotate_read
+    path = _bam(tmp_path / 'a.bam', [('r', 0, '1000M', 100, {'MA': '1000;nuc.Q:101-147,501-147;nuc.QQ:301-147',
+                                                             'AQ': [200, 200]})])
+    read = _records(path)['r']
+    assert _annotate_read(read, [('nfr', '', 100, 200, None, [], '')], {'nfr': ''}, filtered=True) == 1
+    assert 'nuc.QQ' not in read.get_tag('MA') and 'nuc.Q:101-147,501-147' in read.get_tag('MA')
+
+
+def test_filtered_annotation_keeps_records_normalizing_cannot_help(tmp_path):
+    """Codex E6: both MA and Ma unusable, and a record whose only calls are incompatible repeats: their tags stay."""
+    from fiberhmm.scan.finalize import _annotate_read
+    path = _bam(tmp_path / 'k.bam', [('a', 0, '1000M', 100, {'MA': 'invalid', 'Ma': 'also bad'}),
+                                     ('b', 0, '1000M', 100, {'MA': '1000;nuc.Q:;nuc.QQ:301-147', 'AQ': [20, 20]})])
+    recs = _records(path)
+    for name in 'ab':
+        before = recs[name].to_string()
+        _annotate_read(recs[name], None, {'nfr': ''}, filtered=True)
+        assert recs[name].to_string() == before, name
+
+
+def test_comma_string_qualities_are_not_read_digit_by_digit(tmp_path):
+    path = _bam(tmp_path / 'z.bam', [('r', 0, '1000M', 100, {'ns': [100, 500], 'nl': [147, 147], 'nq': '200,200'})])
+    assert record_gate({'min_fp_quality': 100}, [path]).keeps(_records(path)['r'])
+
+
+def test_signal_intent_follows_the_input_not_a_shared_path(tmp_path):
+    """Codex E6 (A-M4): two inputs whose materialized bytes coincide; only the one with signal filters is
+    filtered."""
+    from fiberhmm.scan.runner import resolve_datasets
+    from test_scan_read_filters import HEADER
+    path = _bam(tmp_path / 'p.bam', [('u', 0, '1000M', 100, {})], header=json.loads(json.dumps(HEADER)))
+    ids = []
+    resolve_datasets([dict(dataset_id='b', paths=[path]), dict(dataset_id='a', paths=[path])], ids)
+    assert ids == ['b', 'a']
+
+
+def test_an_ma_without_calls_leaves_every_reader_to_the_legacy_calls(tmp_path):
+    """Codex E6 (A-H8): MA nuc.Q: (empty) beside two legacy calls. The read track counts and draws the legacy
+    calls; under filters the empty sections go, so the nfr decoder reads them too."""
+    from fiberhmm.scan.modules.nfr import nucleosome_runs
+    path = _bam(tmp_path / 'e.bam', [('r', 0, '1000M', 100, {'MA': '1000;nuc.Q:;cpg+:', 'ns': [100, 500],
+                                                             'nl': [147, 147]})])
+    read = _records(path)['r']
+    assert nucleosome_runs(read) == []                                     # 3.3.1's reading, unfiltered
+    gate = record_gate({'min_footprints': 2}, [path])
+    assert gate.keeps(read)
+    gate.normalize(read)
+    assert read.get_tag('MA') == '1000;cpg+:' and nucleosome_runs(read) == [(100, 147), (500, 147)]

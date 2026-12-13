@@ -369,7 +369,8 @@ def record_footprint_count(read, group_frame, min_fp_quality: int = 0, legacy=No
             return _mapped_count(read, s, l, True)
         starts, lengths = _array_pair(read, 'ns', 'nl')
         if starts is not None:
-            nq = list(read.get_tag('nq')) if read.has_tag('nq') else None
+            from fiberhmm.scan.peaks_reads import _optional_ints
+            nq = _optional_ints(read.get_tag('nq')) if read.has_tag('nq') else None   # an array (as peaks reads it)
             s, l = kept(list(starts), list(lengths), nq)
             return _mapped_count(read, s, l, False, legacy)
     except (KeyError, ValueError, TypeError, AttributeError):
@@ -938,18 +939,57 @@ def _drop_incompatible_sections(read, tags) -> None:
 
 
 def _loses_call_groups(read, view) -> bool:
-    """Whether normalizing ``read`` (into ``view``) left an MA/Ma that held a non-empty call group without one."""
-    for tag in ('MA', 'Ma'):
-        try:
-            if not read.has_tag(tag) or not _ma_has_call_group(str(read.get_tag(tag))):
-                continue
-            if not view.has_tag(tag) or not _ma_has_call_group(str(view.get_tag(tag))):
-                if tag == 'MA' and view.has_tag('Ma') and not view.has_tag('MA'):
-                    continue          # an unusable MA gave way to the Ma
-                return True
-        except (KeyError, ValueError, TypeError):
-            continue
-    return False
+    """Whether normalizing ``read`` (into ``view``) left the annotation tag the read track reads (MA unless it is
+    rejected beside an Ma, else Ma) without the non-empty call group it held."""
+    try:
+        tag = 'MA' if read.has_tag('MA') and (not read.has_tag('Ma') or ma_tag_is_spec(str(read.get_tag('MA')))) \
+            else 'Ma'                                    # _read_ma_tags' choice
+        if not read.has_tag(tag) or not _ma_has_call_group(str(read.get_tag(tag))):
+            return False
+        return not view.has_tag(tag) or not _ma_has_call_group(str(view.get_tag(tag)))
+    except (KeyError, ValueError, TypeError):
+        return False
+
+
+def needs_normalizing(read) -> bool:
+    """Whether ``normalize_annotations`` could change ``read`` (an MA FiberHMM cannot parse, or a repeated section)."""
+    def plain(tag, check_spec):
+        if not read.has_tag(tag):
+            return True
+        value = str(read.get_tag(tag))
+        names = [p.partition(':')[0] for p in value.split(';')[1:]]
+        heads = [n[:_strand_index(n)] if _strand_index(n) > 0 else n for n in names]
+        return len(heads) == len(set(heads)) and (not check_spec or ma_tag_is_spec(value)) \
+            and not _empty_call_sections(value)
+    return not (plain('MA', True) and plain('Ma', False))
+
+
+def _empty_call_sections(ma: str) -> bool:
+    """Whether a spec MA holds nuc/msp/tf sections but no call in any (FiberBrowser then reads the legacy tags,
+    while an MA decoder would read the empty groups)."""
+    if not ma_tag_is_spec(ma) or _ma_has_call_group(ma):
+        return False
+    return any(p.partition(':')[0][:max(_strand_index(p.partition(':')[0]), 0)] in _CALL_GROUPS
+               for p in ma.split(';')[1:] if p)
+
+
+def normalize_annotations(read) -> None:
+    """``RecordGate.normalize``'s rewrite, in place: an MA FiberHMM's parser rejects beside an Ma gives way to the Ma,
+    and a repeated nuc/msp section with another quality spec is dropped with its AQ bytes and AN names."""
+    from fiberhmm.io.ma_tags import replace_read_tags
+    if read.has_tag('MA') and read.has_tag('Ma') and not ma_tag_is_spec(str(read.get_tag('MA'))):
+        replace_read_tags(read, {t: None for t in ('MA', 'AQ', 'AN') if read.has_tag(t)})
+    for tags in (('MA', 'AQ', 'AN'), ('Ma', 'Aq', 'An')):
+        if read.has_tag(tags[0]):
+            _drop_incompatible_sections(read, tags)
+            value = str(read.get_tag(tags[0]))
+            if _empty_call_sections(value):
+                # An MA whose call groups are all empty: the read track reads the legacy calls (its rows, its Min
+                # footprints count), so the empty sections go and every decoder falls back to them too.
+                pieces = value.split(';')
+                kept = [p for p in pieces[1:] if p and p.partition(':')[0][:max(_strand_index(p.partition(':')[0]), 0)]
+                        not in _CALL_GROUPS]
+                replace_read_tags(read, {tags[0]: (';'.join([pieces[0], *kept]), 'Z')})
 
 
 def _byte_list(value) -> list:
@@ -1016,6 +1056,7 @@ class RecordGate:
         self._headers: Dict[int, tuple] = {}
         self._digests: Optional[Dict[str, List[str]]] = None
         self._fire: Dict[str, bool] = {}
+        self._nuc_gate: Optional['RecordGate'] = None
         import threading
         self._lock = threading.Lock()
 
@@ -1089,14 +1130,7 @@ class RecordGate:
         if not self.active:
             return read
         try:
-            def plain(tag, check_spec):
-                if not read.has_tag(tag):
-                    return True
-                value = str(read.get_tag(tag))
-                names = [p.partition(':')[0] for p in value.split(';')[1:]]
-                heads = [n[:_strand_index(n)] if _strand_index(n) > 0 else n for n in names]
-                return len(heads) == len(set(heads)) and (not check_spec or ma_tag_is_spec(value))
-            if plain('MA', True) and plain('Ma', False):
+            if not needs_normalizing(read):
                 return read
             import pysam
             copy_ = pysam.AlignedSegment.fromstring(read.to_string(), read.header)
@@ -1224,22 +1258,27 @@ class RecordGate:
             return False
 
     def _gates_every_call(self, read, ctx) -> bool:
-        """Whether the record has nucleosome calls (its MA nuc group, else ns/nl: the family its footprints come
-        from) and the policy's floor and nq gate remove every one. A record whose footprints are the stretches
-        between its MSPs keeps them (the gates leave its MSPs alone)."""
+        """Whether the record has nucleosome calls (its MA nuc group, else ns/nl: per family, as the read track
+        reads them) and the policy's floor and nq gate remove every one. A record whose footprints are the
+        stretches between its MSPs keeps them (the gates leave its MSPs alone). Only the nucleosome gates apply
+        here, so no file's FIRE verdict is needed."""
         def calls(r):
             arrays = ma_call_arrays(_read_ma_tags(r, ctx['frame']), read_length=r.query_length or 0,
                                     is_reverse=bool(r.is_reverse))
-            if arrays:
-                return len(arrays['nuc'][0]) if 'nuc' in arrays else None
+            if 'nuc' in arrays:
+                return len(arrays['nuc'][0])
             starts, _l = _array_pair(r, 'ns', 'nl')
             return None if starts is None else len(starts)
         before = calls(read)
         if not before:
             return False
+        if self._nuc_gate is None:
+            self._nuc_gate = RecordGate({'min_fp_quality': self.min_fp_quality,
+                                         'quality': [dict(g, layer='nuc') for g in self.quality
+                                                     if _layer_matches(g['layer'], 'nuc')]}, self.paths)
         import pysam
         gated = pysam.AlignedSegment.fromstring(read.to_string(), read.header)
-        self.transform(gated)
+        self._nuc_gate.transform(gated)
         return not calls(gated)
 
     def normalize(self, read) -> None:
@@ -1249,13 +1288,8 @@ class RecordGate:
         ignore) is dropped with its AQ bytes and AN names. A record the rules leave alone is not touched."""
         if not self.active:
             return
-        from fiberhmm.io.ma_tags import replace_read_tags
         try:
-            if read.has_tag('MA') and read.has_tag('Ma') and not ma_tag_is_spec(str(read.get_tag('MA'))):
-                replace_read_tags(read, {t: None for t in ('MA', 'AQ', 'AN') if read.has_tag(t)})
-            for tags in (('MA', 'AQ', 'AN'), ('Ma', 'Aq', 'An')):
-                if read.has_tag(tags[0]):
-                    _drop_incompatible_sections(read, tags)
+            normalize_annotations(read)
         except (KeyError, ValueError, TypeError, AttributeError, OverflowError, struct.error):
             return                              # a record it cannot rewrite is read as it is
 

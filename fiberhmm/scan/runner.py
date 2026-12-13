@@ -170,7 +170,7 @@ def _carry_record(read) -> bool:
     return True
 
 
-def resolve_datasets(datasets: Sequence[Mapping[str, Any]]):
+def resolve_datasets(datasets: Sequence[Mapping[str, Any]], position_ids: Optional[list] = None):
     """Datasets in canonical order and the shared reference (contig -> length, header order).
 
     Every input must carry the same reference (same contig names and lengths). A dataset given without a
@@ -209,6 +209,8 @@ def resolve_datasets(datasets: Sequence[Mapping[str, Any]]):
     ids = [x['dataset_id'] for x in items]
     if len(set(ids)) != len(ids):
         raise ScanRefused('dataset ids must be unique (an unlabelled dataset is dataset_<canonical ordinal + 1>)')
+    if position_ids is not None:
+        position_ids[:] = [x['dataset_id'] for x in items]      # the dataset id of each input, in input order
     out = [Dataset(dataset_id=x['dataset_id'], ordinal=o, chemistry=x['chemistry'], paths=tuple(x['paths']),
                    content_ids=tuple(x['content_ids'])) for x, o in zip(items, ordinals)]
     out.sort(key=lambda d: d.ordinal)
@@ -616,10 +618,10 @@ def run_units(datasets: Sequence[Mapping[str, Any]], units, *, modules: Sequence
             from .signal import materialize
             datasets = materialize(datasets, out / WORK / '_signal',
                                    cancel=cancel.is_set if cancel is not None else None)
-        filtered_paths = {str(Path(p).expanduser().resolve()) for d, f in zip(datasets, signal_filtered) if f
-                          for p in (d.get('paths') or ([d['path']] if d.get('path') else []))}
-        resolved, reference = resolve_datasets(datasets)
-        signal_filtered = tuple(d.dataset_id for d in resolved if filtered_paths & set(d.paths))
+        position_ids: list = []
+        resolved, reference = resolve_datasets(datasets, position_ids)
+        # by input position (two inputs may share materialized bytes, and so a path)
+        signal_filtered = tuple(i for i, f in zip(position_ids, signal_filtered) if f)
         contigs = list(reference.items())
         for u in units:
             if u.chrom not in reference:
