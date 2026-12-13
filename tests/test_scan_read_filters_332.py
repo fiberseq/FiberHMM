@@ -958,3 +958,29 @@ def test_haplotypes_skip_duplicates_the_consensus_loaders_left_out(tmp_path):
     scan = SimpleNamespace(path=tmp_path, manifest=dict(read_policy=policy, outputs={},
                                                         datasets=[dict(dataset_id='x', files=[dict(path=path)])]))
     assert haplotypes_from_bams(scan, mi)[0] == 1
+
+
+def test_record_probe_accepts_any_file_name(edge):
+    """Codex E4: the probe names each record's file; a valid POSIX name that is not UTF-8 (Linux allows it) must not
+    stop a default calibration (os.fsdecode, never .decode())."""
+    import os
+    from fiberhmm.scan.modules.nuc import _RecordProbe
+    seen = []
+
+    def keep(r):
+        seen.append(keep.current_path)
+        return True
+
+    class OddName:
+        def __init__(self, bam):
+            self.bam, self.filename, self.references = bam, b'/data/odd\xff.bam', bam.references
+
+        def fetch(self, *a):
+            return self.bam.fetch(*a)
+
+        def close(self):
+            self.bam.close()
+    with _RecordProbe((edge['first'],), keep) as probe:
+        probe.bams = [OddName(b) for b in probe.bams]
+        assert probe('chr1', 0, 6000)
+    assert seen[0] == os.fsdecode(b'/data/odd\xff.bam')

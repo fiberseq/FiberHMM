@@ -996,10 +996,10 @@ class _RecordProbe:
                 continue
             if self.read_filter is not None:
                 try:
-                    name = bam.filename
-                    self.read_filter.current_path = name.decode() if isinstance(name, bytes) else str(name)
-                except AttributeError:
-                    pass
+                    import os
+                    self.read_filter.current_path = os.fsdecode(bam.filename)   # any valid POSIX name
+                except Exception:
+                    pass                       # the record's file is a refinement, never a reason to stop
             for r in bam.fetch(chrom, start, end):
                 from fiberhmm.inference.chimeras import is_marked_chimera
                 if is_marked_chimera(r):
