@@ -21,6 +21,7 @@ This module is a port: names and rules follow FiberBrowser's. It never imports F
 from __future__ import annotations
 
 import array
+import copy
 import hashlib
 import json
 import math
@@ -495,6 +496,8 @@ def keeps_signal(read, signal: Mapping, provenance: Mapping) -> bool:
             return read.get_tag(name)
         except (KeyError, AttributeError):
             return _ABSENT
+        except ValueError:
+            return None                     # present but unreadable (e.g. a non-UTF-8 me): unknown, never an error
     status, structure = signal_status(tag('bg'), tag('me'), tag('db'), header=provenance)
     return not ((signal.get('hideBackground') and status == 'background')
                 or (signal.get('excludeUnscored') and status in ('unscored', 'unknown'))
@@ -959,7 +962,14 @@ class RecordGate:
         values = dict(min_footprints=self.min_footprints, uncalled=self.uncalled, min_fp_quality=self.min_fp_quality,
                       signal=self.signal, quality=self.quality, qcfail=self.qcfail,
                       consensus_duplicates=self.consensus_duplicates)
-        return {k: v for k, v in values.items() if v != FILTER_DEFAULTS[k]}
+        return copy.deepcopy({k: v for k, v in values.items() if v != FILTER_DEFAULTS[k]})
+
+    @property
+    def active(self) -> bool:
+        """Whether the gate applies any read-track filter. ``consensus_duplicates`` alone acts only in the consensus
+        loaders (``keeps_evidence``): it does not switch on the read track's way of reading records (``normalize``,
+        the nuc module's no-data datasets), and neither does a gate built with every key at its default."""
+        return any(k != 'consensus_duplicates' for k in self.receipt())
 
     @property
     def filters_records(self) -> bool:
@@ -1066,31 +1076,56 @@ class RecordGate:
         return first['min_value'] if first else 0
 
     def quality_emptied(self, read) -> bool:
-        """Whether the nq gate removes every footprint of the record (all scored, all below it): the read track then
-        draws no row for it, so it measures nothing (peaks gives it no tile, the survey no callable coverage)."""
+        """Whether the nq gate leaves the record no tile: every footprint it places on the reference is scored and
+        below the gate, with no linker between them. The read track (terminal gaps hidden, its default) then draws
+        no row for it, so it measures nothing (the survey gives it no callable coverage). A record with a linker
+        left keeps its row: the gated footprints are holes in it."""
         floor = self.nq_gate()
         if not floor:
             return False
+        from fiberhmm.scan.peaks_reads import CigarCoordMapper, map_tagged_footprints, read_legacy_is_molecular
         ctx = self._context(read.header)
+        read_length = read.query_length or 0
         try:
-            arrays = ma_call_arrays(_read_ma_tags(read, ctx['frame']), read_length=read.query_length or 0,
+            arrays = ma_call_arrays(_read_ma_tags(read, ctx['frame']), read_length=read_length,
                                     is_reverse=bool(read.is_reverse))
             if 'nuc' in arrays:
-                starts, _lengths, quals = arrays['nuc']
+                starts, lengths, quals = arrays['nuc']
+                starts, lengths = _ints(starts), _ints(lengths)
             else:
-                starts, _lengths = _array_pair(read, 'ns', 'nl')
+                starts, lengths = _array_pair(read, 'ns', 'nl')
+                starts, lengths = _ints(starts), _ints(lengths)
                 quals = _byte_list(read.get_tag('nq')) if read.has_tag('nq') else None
-        except (KeyError, ValueError, TypeError, AttributeError):
+                if starts is not None and lengths is not None and read.is_reverse and read_length > 0:
+                    if 'legacy' not in ctx:
+                        from fiberhmm.scan.peaks_reads import legacy_frame
+                        ctx['legacy'] = legacy_frame(read.header)
+                    if read_legacy_is_molecular(read, ctx['legacy']):
+                        starts = [read_length - (a + n) for a, n in zip(starts, lengths)]
+            if starts is None or lengths is None or not len(starts) or quals is None or \
+                    not (len(quals) == len(starts) == len(lengths)):
+                return False
+            fps = map_tagged_footprints(starts, lengths, [int(q) for q in quals],
+                                        CigarCoordMapper(read.cigartuples or (), read.reference_start), min_fp_quality=0)
+        except (KeyError, ValueError, TypeError, AttributeError, IndexError):
             return False
-        if starts is None or not len(starts) or quals is None or len(quals) != len(starts):
+        if not fps or any(fp[3] is None or int(fp[3]) >= floor for fp in fps):
             return False
-        return all(int(q) < floor for q in quals)
+        ordered = sorted(fps, key=lambda fp: fp[0])
+        reach = ordered[0][1]
+        for a, b, *_rest in ordered[1:]:
+            if a > reach:
+                return False                    # a linker between gated footprints stays measured
+            reach = max(reach, b)
+        return True
 
     def normalize(self, read) -> None:
         """Make a gated record's MA what FiberBrowser's read track reads, in place (after the record's identity is
         taken), so every module reads the calls the gate counted: an MA FiberHMM's parser rejects beside an Ma gives
         way to the Ma, and a repeated nuc/msp section with another quality spec (which the read track and the gate
         ignore) is dropped with its AQ bytes and AN names. A record the rules leave alone is not touched."""
+        if not self.active:
+            return
         from fiberhmm.io.ma_tags import replace_read_tags
         try:
             if read.has_tag('MA') and read.has_tag('Ma') and not ma_tag_is_spec(str(read.get_tag('MA'))):
@@ -1098,8 +1133,8 @@ class RecordGate:
             for tags in (('MA', 'AQ', 'AN'), ('Ma', 'Aq', 'An')):
                 if read.has_tag(tags[0]):
                     _drop_incompatible_sections(read, tags)
-        except (KeyError, ValueError, TypeError, AttributeError):
-            return
+        except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+            return                              # a record it cannot rewrite is read as it is
 
     def transform(self, read, path=None, skip_nuc_nq: bool = False) -> None:
         """Apply the quality gates to ``read`` in place (MA/Ma groups, and the legacy tags readers fall back to),

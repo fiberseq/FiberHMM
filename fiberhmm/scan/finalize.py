@@ -491,6 +491,12 @@ def _annotate_read(read, entries, owned):
     are molecular frame (checked before annotating), so no other annotation is touched. A record whose legacy
     calls cannot be expressed as MA keeps its tags and gets no scan group (returns -1)."""
     from fiberhmm.io.scan_ma import LegacyScopeError, ma_read_length, project_to_molecule, replace_scan_groups
+    if entries and read.has_tag('MA'):
+        from fiberhmm.scan.read_filters import ma_tag_is_spec
+        if not ma_tag_is_spec(str(read.get_tag('MA'))):
+            # An MA FiberHMM cannot parse (the read-policy filters read the Ma beside it, so modules may have
+            # marks for it): the record keeps its tags and gets no scan group, as a legacy record out of scope.
+            return -1
     try:
         return _annotate_read_inner(read, entries, owned)
     except LegacyScopeError:

@@ -286,7 +286,7 @@ class NoCalibrationMolecules(ValueError):
 def _record_iter(bam, regions, keep=None):
     """Records of ``regions`` (repeated fetches of overlapping regions deduplicated by QNAME, FLAG, contig and
     start). ``keep``: a predicate applied before deduplication, so a record it rejects never hides a same-key
-    record it keeps (FiberHMM 3.3.2; read-policy filters)."""
+    record it keeps; with it, only identical records collapse (FiberHMM 3.3.2; read-policy filters)."""
     if regions is None:
         for r in bam.fetch(until_eof=True):
             if keep is None or keep(r):
@@ -300,6 +300,10 @@ def _record_iter(bam, regions, keep=None):
             if keep is not None and not keep(r):
                 continue
             key = (r.query_name, r.flag, r.reference_id, r.reference_start)
+            if keep is not None:
+                # the whole record too: two distinct records of one key (a twin, a re-annotated copy) are both
+                # evidence, so the first never hides the second (only repeated fetches of one record collapse)
+                key += (r.to_string(),)
             if key in seen:
                 continue
             seen.add(key)
@@ -454,7 +458,7 @@ def calibrate_thin(bam_path, params: NucParams = DEFAULT_PARAMS, *, label: str =
     R = rows
     lam_rows = np.array([r[0] for r in R], float)
     if len(lam_rows) == 0:
-        raise ValueError('calibrate_thin: thinning produced no matched footprints '
+        raise NoCalibrationMolecules('calibrate_thin: thinning produced no matched footprints '
                          '(too few dense molecules with calls)')
     edges = _bin_edges(lam_rows, 8)
     outcomes = {'log_lambda': [], 'n': [], 'kept': [], 'merged': [], 'split': [], 'dropped': []}

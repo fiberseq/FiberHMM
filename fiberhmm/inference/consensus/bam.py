@@ -174,7 +174,7 @@ def load_bam_payload(datasets, region, options=None, progress=None, *, loader_sa
     result['input_files']=[dict(dataset_id=k,path=str(Path(p).resolve()),size=Path(p).stat().st_size,
         mtime_ns=Path(p).stat().st_mtime_ns) for k,ds in rows.items() for p in ds.paths]
     for source in result['strata']: source['model_manifest']['chemistry_resolution']=chemistry_records[source['dataset_id']]
-    if record_gate is not None:
+    if record_gate is not None and record_gate.receipt():
         # The read-policy filters the evidence was loaded under (only when there are any: unfiltered evidence keeps
         # 3.3.1's manifest). check_saved_evidence refuses to reuse it under other filters.
         receipt=record_gate.receipt()
@@ -508,6 +508,12 @@ def _load_payload_once(state,request,options,progress):
                 lookup=defaultdict(list);recall_excluded={}
                 replayed=request.get('_replay_cache',{}).get(dsid)
                 before_replay={}
+                # Under read-policy filters, (file, record SHA-256): identical records of two files are distinct
+                # evidence, and the file decides the transform the replay must repeat. Without filters, the record
+                # SHA-256 alone, as in 3.3.1 (default evidence is unchanged).
+                per_file=request.get('_record_gate') is not None
+                def replay_key(index,sha):
+                    return (int(index or 0) if per_file else 0,str(sha))
                 for read,unit in zip(representatives,units):
                     if replayed is not None and unit['unit_id'] in replayed:
                         changes,removed=replayed[unit['unit_id']]
@@ -515,9 +521,7 @@ def _load_payload_once(state,request,options,progress):
                         for key in removed:unit.pop(key,None)
                     else:
                         if replayed is not None:before_replay[unit['unit_id']]=dict(unit)
-                        # (file, record SHA-256): identical records of two files are distinct evidence, and the file
-                        # decides the read-policy transform the replay must repeat
-                        lookup[(int(getattr(read,'input_index',0) or 0),str(read.record_sha256))].append((read,unit))
+                        lookup[replay_key(getattr(read,'input_index',0),read.record_sha256)].append((read,unit))
                 replay_names={r.name for matches in lookup.values() for r, _ in matches} if replayed is not None else None
                 found=set()
                 _,_,context_size,mode,_,_=_chemistry_runtime(runtime,chemistry,allow_population=True)
@@ -552,11 +556,11 @@ def _load_payload_once(state,request,options,progress):
                         topology_replay=topology_replay or call_policy=='topology'
                         cached_file=alignment_cache.get(input_index,{}) if alignment_cache is not None else None
                         cached_keys={id(a):k for k,a in cached_file.items()} if cached_file is not None else None
-                        alignments=(a for k,a in cached_file.items() if (input_index,k) in lookup) if cached_file is not None else bam.fetch(actual,lo,hi)
+                        alignments=(a for k,a in cached_file.items() if replay_key(input_index,k) in lookup) if cached_file is not None else bam.fetch(actual,lo,hi)
                         for alignment in alignments:
                             if alignment.is_secondary or alignment.is_supplementary:continue
                             if replay_names is not None and alignment.query_name not in replay_names:continue
-                            key=(input_index,cached_keys[id(alignment)] if cached_keys is not None else hashlib.sha256(alignment.to_string().encode()).hexdigest())
+                            key=replay_key(input_index,cached_keys[id(alignment)] if cached_keys is not None else hashlib.sha256(alignment.to_string().encode()).hexdigest())
                             if key not in lookup or key in found:continue
                             if request.get('_record_gate') is not None and cached_keys is None:
                                 # the scan read policy's quality gates, as the evidence load applied them
@@ -615,7 +619,8 @@ def _load_payload_once(state,request,options,progress):
                     # sampled load holds only alignments still waiting for replay (e.g. DAF
                     # duplicates that may become representatives in a later tranche).
                     for input_index,key in found:
-                        alignment_cache.get(input_index,{}).pop(key,None)
+                        for cached_file in ([alignment_cache.get(input_index,{})] if per_file else alignment_cache.values()):
+                            cached_file.pop(key,None)
                 units,diagnostics=_exclude_recall_failures(units,recall_excluded,ds.label,diagnostics)
                 if replayed is not None:
                     for unit in units:

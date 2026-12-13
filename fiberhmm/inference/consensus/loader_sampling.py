@@ -7,6 +7,7 @@ without decoding its tags we advance one common frontier for CT and GA.
 """
 from bisect import bisect_left
 from collections import Counter
+from copy import deepcopy
 import math
 
 from .. import depth_cap as Cap
@@ -99,9 +100,13 @@ class SampledPayload(dict):
                    any(s['units'] is not previous[s['dataset_id']][0] or
                        len(s['units']) != previous[s['dataset_id']][1] for s in body['strata']))
         for source in body['strata']:
-            resolution = (original[source['dataset_id']].get('model_manifest') or {}).get('chemistry_resolution')
+            manifest = original[source['dataset_id']].get('model_manifest') or {}
+            resolution = manifest.get('chemistry_resolution')
             if resolution is not None:
                 source['model_manifest']['chemistry_resolution'] = resolution
+            # the read-policy filters the evidence was loaded under (check_saved_evidence reads them)
+            if 'read_filters' in manifest:
+                source['model_manifest']['read_filters'] = deepcopy(manifest['read_filters'])
         self.update(body)
         return changed
 

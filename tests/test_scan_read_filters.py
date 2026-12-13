@@ -469,6 +469,37 @@ def test_quality_keys_reach_the_consensus_loader(locus_variant):
         assert nucs(record_gate(filters, [locus_variant])) < full, filters
 
 
+def test_quality_keys_reach_every_module_loader(tmp_path, locus_variant, monkeypatch):
+    """Every module's own record loader gets the policy's gate: fp and nfr through load_bam_payload, nuc through
+    its calibration and molecule filter, peaks through compact_rows (A-M7: fp's tables need not change on this
+    locus, so its loader is asserted directly)."""
+    import sys
+    from fiberhmm.inference.consensus import bam as cbam
+    from fiberhmm.scan import peaks_reads
+    seen = []
+    real_load, real_rows = cbam.load_bam_payload, peaks_reads.compact_rows
+
+    def load(*a, **k):
+        gate = k.get('record_gate')
+        seen.append((sys._getframe(1).f_globals['__name__'], gate.receipt() if gate is not None else None))
+        return real_load(*a, **k)
+
+    def rows(*a, **k):
+        gate = k.get('record_gate')
+        seen.append(('peaks', gate.receipt() if gate is not None else None))
+        return real_rows(*a, **k)
+    monkeypatch.setattr(cbam, 'load_bam_payload', load)
+    monkeypatch.setattr(peaks_reads, 'compact_rows', rows)
+    filters = {'quality': [{'layer': 'nuc', 'quality_name': 'nq', 'min_value': 100}]}
+    _locus_scan(tmp_path / 's', locus_variant, filters)
+    want = {'quality': filters['quality']}
+    by = {}
+    for who, receipt in seen:
+        by.setdefault(who.rsplit('.', 1)[-1], set()).add(json.dumps(receipt, sort_keys=True))
+    for who in ('fp', 'nfr', 'peaks'):
+        assert by.get(who) == {json.dumps(want, sort_keys=True)}, (who, by)
+
+
 def test_annotated_bam_keeps_the_source_calls(tmp_path, locus_variant):
     """Quality gates change what the modules read, never the source record an annotated BAM carries."""
     out = _locus_scan(tmp_path / 'ann', locus_variant,

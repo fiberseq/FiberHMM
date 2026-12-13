@@ -528,11 +528,10 @@ def _anchors(bam, chrom, start, end, include_duplicates=False, row_rule='view', 
         if read.is_unmapped or read.is_secondary or (hidden is not None and hidden(read)):
             continue
         from fiberhmm.inference.chimeras import is_marked_chimera
-        marked = is_marked_chimera(read)
         status = ((include_duplicates or not read.is_duplicate)
-                  and (include_chimeras or not marked)
+                  and (include_chimeras or not is_marked_chimera(read))
                   # the read policy's qcfail key: a plain QC-fail record is no anchor, so a clean one stands in
-                  and (include_qcfail or marked or not read.is_qcfail))
+                  and (include_qcfail or not read.is_qcfail or is_marked_chimera(read)))
         # Unavailable QNAMEs do not link records, even when a marked primary
         # and an unrelated clean supplementary share the same placeholder.
         name = read.query_name
@@ -811,10 +810,6 @@ def _record_tiles(read, lo, hi, *, legacy, group_frame, hide_terminal_gaps, term
         ns = [read_length - (s + l) for s, l in zip(ns, nl)]
     mapper = CigarCoordMapper(read.cigartuples, ref_start)
     footprints = map_tagged_footprints(ns, nl, nq, mapper, min_fp_quality=min_fp_quality)
-    if nq_gate > 0 and footprints and all(fp[3] is not None and fp[3] < nq_gate for fp in footprints):
-        # The nq gate removes every footprint: FiberBrowser draws no row, so the record measures nothing. (A
-        # supplementary row is otherwise explicit evidence; its emptied tiling must not become one accessible tile.)
-        return None
     ma_spans = None
     terminal_drop = set()
     if short_terminal_footprint_bp > 0:
@@ -856,6 +851,12 @@ def _record_tiles(read, lo, hi, *, legacy, group_frame, hide_terminal_gaps, term
     if terminal_filtered and not has_explicit:
         return None
     if not intervals:
+        if nq_gate > 0 and footprints and all(fp[3] is not None for fp in footprints) and \
+                any(fp[3] < nq_gate for fp in footprints):
+            # The nq gate left nothing measured here: the view lies in the hole a gated footprint leaves (or the
+            # gate removed the record's every tile, when FiberBrowser draws no row). A supplementary row's
+            # explicit-evidence fallback must not turn that hole into one accessible tile.
+            return None
         body_start, body_end = ref_start, ref_end
         if stubs_only and hide_terminal_gaps:
             call_body = _extent_union(

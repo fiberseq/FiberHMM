@@ -419,7 +419,13 @@ class NucModule(ScanModuleBase):
         mode = getattr(inputs, 'empty_calibration', 'error')
         if mode not in ('error', 'no_data'):
             raise ValueError("ScanInputs.empty_calibration must be 'error' or 'no_data'")
-        no_data_ok = gate is not None and mode == 'no_data'
+        # Filtered: any read-policy filter other than consensus_duplicates (which acts in the consensus loaders only)
+        # differs from its default. Only a module whose run_unit knows no_data takes it (a subclass with its own
+        # run_unit, such as FiberBrowser's live nuc module, keeps 3.3.1's error).
+        from fiberhmm.scan.reads import DEFAULT_READ_POLICY
+        filtered = (gate is not None and gate.active) or any(
+            filters.get(k, v) != v for k, v in DEFAULT_READ_POLICY['filters'].items() if k != 'consensus_duplicates')
+        no_data_ok = filtered and mode == 'no_data' and type(self).run_unit is NucModule.run_unit
         for ds in inputs.datasets:
             progress.report('nuc', f'calibrating {ds.dataset_id} ({settings["calibration"]}, {scope} windows)')
             with _RecordProbe(ds.paths, read_filter) as probe:
@@ -475,7 +481,7 @@ class NucModule(ScanModuleBase):
                                        read_filter=read_filter, filter_before_dedup=gate is not None,
                                        cut_windows=int(ps.get('reference_cut_windows', CUT_WINDOWS_DEFAULT)),
                                        min_cut_scores=int(ps.get('reference_min_cut', MIN_CUT_DEFAULT)))
-                if ref is None:
+                if ref is None or (no_data_ok and ps.get('ref_median') is None and ref.to_dict()['median'] is None):
                     out['regions'].pop(ds.dataset_id, None)
                     out['datasets'].pop(ds.dataset_id, None)
                     no_data(ds, f'nuc: no usable molecules for the regularity reference of {ds.dataset_id}')

@@ -493,3 +493,182 @@ def test_direct_calibrate_keeps_the_331_error_unless_asked(tmp_path, edge):
     cal = mod.calibrate(ScanInputs((ds,), policy, {'chr1': 6000}, (), empty_calibration='no_data'), (), settings,
                         tmp_path, P())
     assert 'x' in cal['no_data']
+
+
+# ------------------------------------------------------------------ Codex G23 follow-ups
+def test_gated_footprints_leave_holes_not_a_missing_row(tmp_path):
+    """Two nq-20 nucleosomes with a linker between them, nq >= 100: the read track keeps the row (the linker is
+    measured, the nucleosomes are holes), in peaks and in the survey."""
+    from fiberhmm.scan.peaks_reads import compact_rows
+    from fiberhmm.scan.reads import unit_survey
+    from fiberhmm.scan.types import Dataset
+    from fiberhmm.scan.units import plan
+    tags = {'MA': '1000;nuc.Q:101-147,601-147', 'AQ': [20, 20]}
+    path = _bam(tmp_path / 'g.bam', [('prim', 0, '1000M', 100, tags), ('supp', 0x800, '1000M', 100, tags)])
+    gate = record_gate(NQ100, [path])
+    with pysam.AlignmentFile(path) as bam:
+        rows = {r['id']: r['intervals'] for r in compact_rows(bam, 'chrT', 0, 20_000, row_rule='records',
+                                                              record_gate=gate)}
+    assert set(rows) == {'prim', 'supp'}
+    for ivs in rows.values():
+        assert ivs == [[347, 700, -353]]                  # the linker (a gap tile); the nucleosomes are holes
+    # a view inside a hole: no measurement there (3.3.2 before this fix: the supplementary's whole-view tile)
+    with pysam.AlignmentFile(path) as bam:
+        inside = compact_rows(bam, 'chrT', 210, 240, row_rule='records', record_gate=gate)
+    assert inside == []
+    unit = plan({'chrT': 20_000}, genome=True, unit_bp=20_000, stride_bp=20_000)[0][0]
+    ds = [Dataset('x', 0, 'hia5-pacbio', (path,), ())]
+    callable_ = unit_survey(ds, unit, dict(resolve_read_policy({'filters': NQ100}), callable_min_molecules=1))
+    assert callable_['callable']['x'] == [[100, 1100]]
+
+
+def test_sampled_refinement_keeps_the_filter_receipt():
+    from fiberhmm.inference.consensus.bam import check_saved_evidence
+    from fiberhmm.inference.consensus.loader_sampling import SampledPayload
+    from fiberhmm.inference.consensus.parameters import parse_options
+    receipt = {'min_footprints': 5}
+    body = {'strata': [{'dataset_id': 'x', 'units': [], 'model_manifest': {'read_filters': receipt}}]}
+    payload = SampledPayload(body, lambda req: {'strata': [{'dataset_id': 'x', 'units': [1], 'model_manifest': {}}]})
+    payload.refine({})
+    assert payload['strata'][0]['model_manifest']['read_filters'] == receipt
+    with pytest.raises(ValueError, match='read filters'):
+        check_saved_evidence(payload, parse_options({}))
+
+
+def test_a_receipt_is_a_copy():
+    gate = record_gate(NQ100, [])
+    gate.receipt()['quality'][0]['min_value'] = 250
+    assert gate.nq_gate() == 100 and record_gate(NQ100, []).receipt() == {'quality': NQ100['quality']}
+
+
+def test_consensus_duplicates_alone_reads_records_as_they_are(tmp_path):
+    """consensus_duplicates acts in the consensus loaders only: the read-track normalisation stays off."""
+    path = _bam(tmp_path / 'n.bam', [('r', 0, '1000M', 100, {'MA': 'invalid', 'Ma': '1000;nuc+:101-147'})])
+    for gate in (record_gate({'consensus_duplicates': 'exclude'}, [path]),):
+        assert not gate.active
+        read = _records(path)['r']
+        gate.normalize(read)
+        assert read.get_tag('MA') == 'invalid'
+    assert record_gate({'qcfail': 'exclude'}, [path]).active
+
+
+def test_default_peaks_never_decodes_a_dropped_duplicates_chimera_tag(tmp_path):
+    """3.3.1 left a duplicate out before reading its chimera tags; the qcfail key must not change that order."""
+    from fiberhmm.inference import chimeras
+    from fiberhmm.scan.peaks_reads import _anchors
+    path = _bam(tmp_path / 'd.bam', [('d', 0x400 | 0x200, '1000M', 100, {'MA': '1000;nuc.:101-147'})])
+    calls = []
+    real = chimeras.is_marked_chimera
+    try:
+        chimeras.is_marked_chimera = lambda r: calls.append(r.query_name) or real(r)
+        with pysam.AlignmentFile(path) as bam:
+            list(_anchors(bam, 'chrT', 0, 20_000, row_rule='records'))
+    finally:
+        chimeras.is_marked_chimera = real
+    assert calls == []
+
+
+def test_unparsable_ma_record_keeps_its_tags_when_annotated(tmp_path):
+    from fiberhmm.scan.finalize import _annotate_read
+    path = _bam(tmp_path / 'a.bam', [('r', 0, '1000M', 100, {'MA': 'invalid', 'Ma': '1000;nuc+:101-147'})])
+    read = _records(path)['r']
+    before = read.to_string()
+    assert _annotate_read(read, [('nfr', '', 100, 200, None, [], '')], {'nfr': ''}) == -1
+    assert read.to_string() == before
+
+
+def test_normalize_leaves_a_record_it_cannot_rewrite(tmp_path):
+    """Incompatible repeated sections with an AQ value no byte holds: the record is read as it is, never an error."""
+    path = _bam(tmp_path / 'o.bam', [('r', 0, '1000M', 100, {'MA': '1000;nuc.Q:101-147;nuc.QQ:401-147'})])
+    read = _records(path)['r']
+    read.set_tag('AQ', array.array('H', [300, 20, 20]))
+    gate = record_gate({'qcfail': 'exclude'}, [path])
+    gate.normalize(read)
+    assert read.get_tag('MA') == '1000;nuc.Q:101-147;nuc.QQ:401-147'
+
+
+def test_unreadable_signal_tag_is_unknown_not_an_error():
+    from fiberhmm.scan.read_filters import keeps_signal
+
+    class Read:
+        def get_tag(self, name):
+            if name == 'me':
+                raise UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'invalid start byte')
+            raise KeyError(name)
+    assert keeps_signal(Read(), {'hideBackground': True}, {'tag_schema': 5})
+    assert not keeps_signal(Read(), {'excludeUnscored': True}, {'tag_schema': 5})
+
+
+def test_haplotypes_follow_the_scans_admission_rules(tmp_path):
+    """A duplicate the scan left out (same QNAME, HP 2) no longer makes the kept HP 1 molecule unphased."""
+    from types import SimpleNamespace
+    from fiberhmm.assoc.scanio import MoleculeIndex, haplotypes_from_bams
+    path = _bam(tmp_path / 'h.bam', [('x', 0, '1000M', 100, {'HP': 1, 'MA': '1000;nuc.:101-147'}),
+                                     ('x', 0x400, '1000M', 300, {'HP': 2, 'MA': '1000;nuc.:101-147'})])
+    mi = MoleculeIndex()
+    mi.add('mol', 'x', 'x')
+
+    def hap(filters):
+        policy = resolve_read_policy({'filters': filters} if filters else {})
+        scan = SimpleNamespace(path=tmp_path, manifest=dict(read_policy=policy, outputs={},
+                                                            datasets=[dict(dataset_id='x', files=[dict(path=path)])]))
+        return haplotypes_from_bams(scan, mi)[0]
+    assert hap(None) == 0                                         # unfiltered: 3.3.1 (every record counts)
+    assert hap({'min_footprints': 1}) == 1
+
+
+def test_population_keeps_distinct_records_of_one_key(tmp_path):
+    from fiberhmm.nuc.thinning import _record_iter
+    path = _bam(tmp_path / 't.bam', [('t', 0, '1000M', 100, {'MA': '1000;nuc.:101-147'}),
+                                     ('t', 0, '1000M', 100, {'MA': '1000;nuc.:401-147'})])
+    regions = [('chrT', 0, 600), ('chrT', 500, 2000)]               # overlapping: every record fetched twice
+    with pysam.AlignmentFile(path) as bam:
+        assert len(list(_record_iter(bam, regions))) == 1         # 3.3.1's key (unfiltered: unchanged)
+    with pysam.AlignmentFile(path) as bam:
+        assert len(list(_record_iter(bam, regions, keep=lambda r: True))) == 2
+
+
+def test_min_mapq_alone_gives_no_data_not_an_abort(tmp_path, edge):
+    from fiberhmm.scan import plan, run_units
+    units = plan({'chr1': 6000}, genome=True, unit_bp=2000, stride_bp=2000)
+    out = tmp_path / 'scan'
+    run_units([{'dataset_id': 'x', 'paths': [edge['first']]}], units, modules=['peaks', 'nuc'], out=out,
+              annotate=False, read_policy={'filters': {'min_mapq': 70}}, cores=1)
+    assert 'x' in json.loads((out / 'nuc' / 'extra' / 'calibration.json').read_text())['no_data']
+
+
+def test_a_subclass_with_its_own_run_unit_keeps_the_error(tmp_path, edge):
+    """FiberBrowser's live nuc module overrides run_unit and reads every dataset's calibration: no_data is not
+    offered to it."""
+    from fiberhmm.scan.modules.nuc import NucModule
+    from fiberhmm.scan.types import Dataset, ScanInputs
+
+    class Live(NucModule):
+        def run_unit(self, *a, **k):
+            raise AssertionError
+    mod = Live()
+    policy = resolve_read_policy({'filters': {'min_footprints': 1000, 'qcfail': 'exclude'}})
+    inputs = ScanInputs((Dataset('x', 0, 'ddda', (edge['first'],), ()),), policy, {'chr1': 6000}, (),
+                        empty_calibration='no_data')
+
+    class P:
+        def report(self, *a, **k):
+            pass
+    with pytest.raises(ValueError, match='no records passing'):
+        mod.calibrate(inputs, (), mod.resolve({}), tmp_path, P())
+
+
+def test_continuing_a_scan_made_under_earlier_filter_rules_is_refused(tmp_path, edge):
+    from fiberhmm.scan import plan, run_units
+    from fiberhmm.scan.runner import ScanRefused
+    units = plan({'chr1': 6000}, genome=True, unit_bp=2000, stride_bp=2000)
+    out = tmp_path / 'scan'
+    kw = dict(modules=['peaks'], out=out, annotate=False, read_policy={'filters': NQ100}, cores=1)
+    run_units([{'dataset_id': 'x', 'paths': [edge['first']]}], units, **kw)
+    key = json.loads((out / 'work' / 'scan_key.json').read_text())
+    assert key['read_rules'] == '3.3.2'
+    key.pop('read_rules')
+    key['base'] = 'an earlier base'                                   # as FiberHMM 3.3.1 wrote it
+    (out / 'work' / 'scan_key.json').write_text(json.dumps(key))
+    with pytest.raises(ScanRefused, match='earlier FiberHMM'):
+        run_units([{'dataset_id': 'x', 'paths': [edge['first']]}], units, continue_run=True, **kw)

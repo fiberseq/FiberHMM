@@ -296,12 +296,29 @@ def scan_id_of(manifest: Mapping[str, Any]) -> str:
     return I.digest(key, 16)
 
 
+#: The read-track filter rules' revision. FiberHMM 3.3.2 changed what some filtered records give (audit 63: per-file
+#: legacy frame, nq-emptied records, MA normalisation, no-data calibration), so results cached under filters by 3.3.1
+#: are not reused; unfiltered scans carry no revision and keep their keys.
+READ_RULES = '3.3.2'
+
+
+def read_rules(policy: Mapping[str, Any]):
+    """``READ_RULES`` for a policy with read-track filters (keys the resolved policy keeps only off their defaults),
+    else None."""
+    from .read_filters import FILTER_DEFAULTS
+    filters = (policy or {}).get('filters') or {}
+    return READ_RULES if any(k in filters for k in FILTER_DEFAULTS) else None
+
+
 def base_key(contigs_sha: str, resolved, policy: Mapping[str, Any]) -> str:
     """What every unit result depends on besides its module and its unit: the reference, the datasets
     (ordinal, label, chemistry, content ids) and the read policy. Not the plan and not other modules, so a
     scan can be extended with new units or re-run for one module and keep every other result."""
-    return I.digest([contigs_sha, [[d.ordinal, d.dataset_id, d.chemistry, list(d.content_ids)] for d in resolved],
-                     policy])
+    key = [contigs_sha, [[d.ordinal, d.dataset_id, d.chemistry, list(d.content_ids)] for d in resolved], policy]
+    rules = read_rules(policy)
+    if rules is not None:
+        key.append({'read_rules': rules})
+    return I.digest(key)
 
 
 def _survey_key(base, unit: ScanUnit) -> str:
@@ -663,6 +680,9 @@ def _check_continue(out: Path, manifest: dict, continue_run: bool, base: str, ex
                           'interrupted fiberhmm-scan run')
     if extend:
         if previous.get('base') != base:
+            if previous.get('read_rules') != read_rules(manifest.get('read_policy')):
+                raise ScanRefused(f'extending the scan in {out} refused: it was made by an earlier FiberHMM, whose read '
+                                  'filters read some records differently; write a new scan')
             raise ScanRefused(f'extending the scan in {out} refused: the reference, the datasets (files, labels, '
                               'chemistry) or the read policy differ')
         return
@@ -671,6 +691,9 @@ def _check_continue(out: Path, manifest: dict, continue_run: bool, base: str, ex
                  if I.canonical_json(_key_view(previous, k)) != I.canonical_json(_key_view(manifest, k))]
         if previous.get('base') != base and not diffs:
             diffs = ['dataset labels']
+            if previous.get('read_rules') != read_rules(manifest.get('read_policy')):
+                diffs = ["the read filters' rules (the scan was made by an earlier FiberHMM, whose filters read some "
+                         'records differently: write a new scan)']
         raise ScanRefused('--continue refused: inputs, plan, read policy or module settings differ from the scan in '
                           f'{out} ({", ".join(diffs) or "scan key"}). Rerun with the original arguments, or write a '
                           'new scan to a new output directory. Only --cores, --window-jobs and --json-progress may '
@@ -705,9 +728,11 @@ def _run_locked(out, resolved, reference, contigs, units, units_info, mods, poli
     base = base_key(pre['reference']['contigs_sha256'], resolved, policy)
     _check_continue(out, pre, continue_run, base, extend, prepared_evidence)
     (out / WORK).mkdir(parents=True, exist_ok=True)
-    _write_json(out / WORK / 'scan_key.json', dict(scan_id=pre['scan_id'], base=base, reference=pre['reference'],
-                                                  datasets=pre['datasets'], read_policy=pre['read_policy'],
-                                                  units=pre['units'], modules=pre['modules']))
+    scan_key = dict(scan_id=pre['scan_id'], base=base, reference=pre['reference'], datasets=pre['datasets'],
+                    read_policy=pre['read_policy'], units=pre['units'], modules=pre['modules'])
+    if read_rules(policy) is not None:
+        scan_key['read_rules'] = read_rules(policy)
+    _write_json(out / WORK / 'scan_key.json', scan_key)
     plan_digest = I.digest([u.to_json() for u in units])
     for name, mod, settings in mods:
         calibration_started = time.monotonic()

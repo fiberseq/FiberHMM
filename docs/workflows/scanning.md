@@ -257,14 +257,22 @@ Under any of these filters, FiberHMM 3.3.2 also:
   parse gives way to an `Ma` beside it, and a repeated `nuc` or `msp` section
   with another quality spec (which the read track ignores) is left out, with
   its `AQ` bytes and `AN` names;
-- gives no row and no callable coverage to a record whose every footprint the
-  `nq` gate removes (the read track draws no row for it);
+- leaves a footprint the `nq` gate removes as a hole: the stretch it covered
+  is unmeasured, never an accessible tile. A record with no linker left
+  between its gated footprints gives no row and no callable coverage (the
+  read track draws no row for it);
 - treats a dataset the filters leave without calibration molecules as no
-  data: `nuc` records it under `no_data` in its calibration record and writes
-  nothing for it, and the other datasets and modules go on. Without filters, an
-  empty dataset still stops the scan. Python callers of a module's
+  data: `nuc` records it under `no_data` in its calibration record and reads
+  no molecule of it (its columns in pooled tables are empty), and the other
+  datasets and modules go on. Without filters, an empty dataset still stops
+  the scan. Python callers of a module's
   `calibrate` choose with `ScanInputs(..., empty_calibration='no_data')`; the
   default, `'error'`, keeps FiberHMM 3.3.1's error.
+
+`--continue` and extending refuse a scan made under filters by an earlier
+FiberHMM (its filters read some records differently); write a new scan.
+`consensus_duplicates` acts in the consensus loaders only; on its own it
+changes nothing else.
 
 ### What the filters leave as they are
 
