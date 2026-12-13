@@ -279,15 +279,26 @@ def _floor_curve(rows, min_rows=30):
 # calibrate_thin
 # ---------------------------------------------------------------------------
 
-def _record_iter(bam, regions):
+class NoCalibrationMolecules(ValueError):
+    """The calibration sample holds no usable molecule."""
+
+
+def _record_iter(bam, regions, keep=None):
+    """Records of ``regions`` (repeated fetches of overlapping regions deduplicated by QNAME, FLAG, contig and
+    start). ``keep``: a predicate applied before deduplication, so a record it rejects never hides a same-key
+    record it keeps (FiberHMM 3.3.2; read-policy filters)."""
     if regions is None:
-        yield from bam.fetch(until_eof=True)
+        for r in bam.fetch(until_eof=True):
+            if keep is None or keep(r):
+                yield r
         return
     seen = set()
     for chrom, start, end in regions:
         if chrom not in bam.references:
             continue
         for r in bam.fetch(chrom, max(0, int(start)), int(end)):
+            if keep is not None and not keep(r):
+                continue
             key = (r.query_name, r.flag, r.reference_id, r.reference_start)
             if key in seen:
                 continue
@@ -297,12 +308,16 @@ def _record_iter(bam, regions):
 
 def load_population(bam_paths, params: NucParams = DEFAULT_PARAMS, n_population: int = 2000,
                     regions: Optional[Sequence[Tuple[str, int, int]]] = None,
-                    stats: Optional[dict] = None, read_filter=None, fiber_reads: bool = True):
+                    stats: Optional[dict] = None, read_filter=None, fiber_reads: bool = True,
+                    filter_before_dedup: bool = False):
     """(molecules, fiber_reads, caller settings, chemistry) for the
     hash-ranked calibration population of one dataset (primary records of
     one or more BAMs, optionally restricted to ``regions`` and to records
     passing ``read_filter``). With ``fiber_reads=False`` (self calibration)
-    no caller input is built and the caller settings are None."""
+    no caller input is built and the caller settings are None.
+    ``filter_before_dedup``: apply ``read_filter`` before deduplicating
+    repeated regional fetches (FiberHMM 3.3.2, for read-policy filters; the
+    default keeps 3.3.1's order)."""
     import pysam
     from fiberhmm.nuc.recall import CallerSettings, fiber_read_from_record
     if isinstance(bam_paths, (str, os.PathLike)):
@@ -318,14 +333,19 @@ def load_population(bam_paths, params: NucParams = DEFAULT_PARAMS, n_population:
                 chem = DecodeContext(bam.header, params).chemistry
                 if fiber_reads:
                     settings = CallerSettings.from_header(bam.header)
-            names.update(r.query_name for r in _record_iter(bam, regions) if usable(r))
+            if filter_before_dedup:
+                names.update(r.query_name for r in _record_iter(bam, regions, usable))
+            else:
+                names.update(r.query_name for r in _record_iter(bam, regions) if usable(r))
     keep = set(sorted(names, key=molecule_hash)[:n_population * 2])   # density filter trims later
     mols, frs = [], {}
     for path in bam_paths:
         with pysam.AlignmentFile(str(path), 'rb') as bam:
             ctx = DecodeContext(bam.header, params)
-            for r in _record_iter(bam, regions):
-                if not usable(r) or r.query_name not in keep or r.query_name in frs:
+            records = _record_iter(bam, regions, usable) if filter_before_dedup else \
+                (r for r in _record_iter(bam, regions) if usable(r))
+            for r in records:
+                if r.query_name not in keep or r.query_name in frs:
                     continue
                 m, why = decode_record(r, ctx)
                 if stats is not None:
@@ -346,7 +366,7 @@ def calibrate_thin(bam_path, params: NucParams = DEFAULT_PARAMS, *, label: str =
                    holdout: float = 0.2, cores: int = 1,
                    regions: Optional[Sequence[Tuple[str, int, int]]] = None,
                    settings_overrides: Optional[dict] = None, progress=None,
-                   read_filter=None) -> NucCalibration:
+                   read_filter=None, filter_before_dedup: bool = False) -> NucCalibration:
     """Thinning calibration of one dataset (NUC 4.1). ``bam_path`` is a path
     or a list of paths (the dataset's files); ``regions`` restricts the
     population to records overlapping them."""
@@ -355,9 +375,9 @@ def calibrate_thin(bam_path, params: NucParams = DEFAULT_PARAMS, *, label: str =
             progress(msg)
     stats: dict = {}
     mols, frs, settings, chem = load_population(bam_path, params, n_population, regions, stats,
-                                                read_filter=read_filter)
+                                                read_filter=read_filter, filter_before_dedup=filter_before_dedup)
     if not mols:
-        raise ValueError('calibrate_thin: no usable molecules in the calibration sample')
+        raise NoCalibrationMolecules('calibrate_thin: no usable molecules in the calibration sample')
     if settings_overrides:
         settings = replace(settings, **settings_overrides)
     # informative-density matching: central 90%

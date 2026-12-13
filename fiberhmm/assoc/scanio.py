@@ -158,17 +158,24 @@ def haplotypes_from_bams(scan, mi: MoleculeIndex, tag: str = 'HP', regions=None)
         for q in qs:
             want[mi.dataset[i]][q].add(i)
     val: Dict[int, set] = defaultdict(set)
+    from fiberhmm.scan.reads import record_gate
+    filters = (scan.manifest.get('read_policy') or {}).get('filters') or {}
     for ds in scan.manifest.get('datasets', []):
         wq = want.get(ds['dataset_id'])
         if not wq:
             continue
         annotated = [dict(path=str(scan.path / f['path'])) for f in
                      scan.manifest.get('outputs', {}).get('annotated', []) if f['dataset_id'] == ds['dataset_id']]
+        # The scan's read-track filters (3.3.1 keys and later): a record the scan left out gives no haplotype.
+        # Without them (gate None) every record of the molecule counts, as in 3.3.1.
+        gate = record_gate(filters, [f['path'] for f in ds.get('files', [])])
         for f in annotated or ds.get('files', []):
             with pysam.AlignmentFile(f['path']) as bam:
                 it = (bam.fetch(c, s, e) for c, s, e in regions) if regions is not None else [bam.fetch(until_eof=True)]
                 for chunk in it:
                     for r in chunk:
+                        if gate is not None and r.query_name in wq and not gate.keeps(r):
+                            continue
                         for i in wq.get(r.query_name, ()):
                             val[i].add(r.get_tag(tag) if r.has_tag(tag) else 0)
     out = np.zeros(mi.n, dtype=object)
@@ -413,7 +420,7 @@ def transferable_states(scan, type_id, positions, width, mi, regions=None):
                     for read in bam.fetch(c, max(0, int(start[ix].min())), int(end[ix].max())):
                         if not passes(read, scan.manifest['read_policy']['filters']):
                             continue
-                        if gate is not None and gate.transforms:
+                        if gate is not None:
                             gate.transform(read, f['path'])     # the scan's quality gates (3.3.1)
                         nucs = reader.nucleosomes(read) if type_id == 'nfr.region' else None
                         if type_id == 'nfr.region' and nucs is None:

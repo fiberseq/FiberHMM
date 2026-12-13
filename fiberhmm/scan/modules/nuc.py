@@ -399,12 +399,22 @@ class NucModule(ScanModuleBase):
         def read_filter(r):
             if not passes(r, filters):
                 return False
-            if gate is not None and gate.transforms:
+            if gate is not None:
                 gate.transform(r)        # the quality gates, before the calibration reads the record's calls
             return True
         scope = settings['calibration_scope']
         out = {'schema': CAL_SCHEMA, 'source': settings['calibration'], 'scope': scope, 'regions': {},
                'datasets': {}}
+
+        def no_data(ds, reason):
+            # The read-track filters leave the dataset nothing to calibrate on: real data, not an error. The
+            # dataset gets no nuc output (``no_data``) and the other datasets and modules go on. Without filters
+            # (gate None) an empty dataset still stops the scan, as in 3.3.1.
+            if gate is None:
+                raise ValueError(reason)
+            progress.report('nuc', f'{ds.dataset_id}: no nuc output ({reason})')
+            out.setdefault('no_data', {})[ds.dataset_id] = reason
+        from fiberhmm.nuc.thinning import NoCalibrationMolecules
         for ds in inputs.datasets:
             progress.report('nuc', f'calibrating {ds.dataset_id} ({settings["calibration"]}, {scope} windows)')
             with _RecordProbe(ds.paths, read_filter) as probe:
@@ -414,25 +424,36 @@ class NucModule(ScanModuleBase):
                 else:
                     regions = calibration_regions(units, int(settings['calibration_units']), has_records=probe)
             if not regions:
-                raise ValueError(f'nuc: no records passing the read policy for {ds.dataset_id} '
-                                 + ('in the reference' if scope == 'data' else 'in the scanned territory'))
+                no_data(ds, f'nuc: no records passing the read policy for {ds.dataset_id} '
+                        + ('in the reference' if scope == 'data' else 'in the scanned territory'))
+                continue
             out['regions'][ds.dataset_id] = [f'{c}:{a}-{b}' for c, a, b in regions]
             import pysam
             with pysam.AlignmentFile(ds.paths[0], 'rb', check_sq=False) as _bam:
                 ds_params = self._dataset_params(params, ds.chemistry, _bam.header)
             if settings['calibration'] == 'thin':
-                cal = calibrate_thin(list(ds.paths), ds_params, label=ds.dataset_id,
-                                     n_population=int(settings['calibration_population']),
-                                     seeds=int(settings['calibration_seeds']),
-                                     n_targets=int(settings['calibration_targets']),
-                                     cores=max(1, int(inputs.cores)), regions=regions,
-                                     read_filter=read_filter)
+                try:
+                    cal = calibrate_thin(list(ds.paths), ds_params, label=ds.dataset_id,
+                                         n_population=int(settings['calibration_population']),
+                                         seeds=int(settings['calibration_seeds']),
+                                         n_targets=int(settings['calibration_targets']),
+                                         cores=max(1, int(inputs.cores)), regions=regions,
+                                         read_filter=read_filter, filter_before_dedup=gate is not None)
+                except NoCalibrationMolecules:
+                    if gate is None:
+                        raise
+                    out['regions'].pop(ds.dataset_id, None)
+                    no_data(ds, f'nuc: no usable molecules in the calibration sample of {ds.dataset_id}')
+                    continue
             else:
                 mols, _frs, _s, chem = load_population(list(ds.paths), ds_params,
                                                        int(settings['calibration_population']), regions,
-                                                       read_filter=read_filter, fiber_reads=False)
+                                                       read_filter=read_filter, fiber_reads=False,
+                                                       filter_before_dedup=gate is not None)
                 if not mols:
-                    raise ValueError(f'nuc: no usable molecules in the calibration sample of {ds.dataset_id}')
+                    out['regions'].pop(ds.dataset_id, None)
+                    no_data(ds, f'nuc: no usable molecules in the calibration sample of {ds.dataset_id}')
+                    continue
                 cal = calibrate_self(mols, ds_params, label=ds.dataset_id, chemistry=chem,
                                      max_molecules=int(settings['calibration_population']))
             out['datasets'][ds.dataset_id] = cal.to_dict()
@@ -446,11 +467,14 @@ class NucModule(ScanModuleBase):
                 ref = nucreg_reference(list(ds.paths), ds_params, reg, regions,
                                        n_population=int(settings['calibration_population']),
                                        n_windows=int(ps['reference_windows']), seed=int(ps['reference_seed']),
-                                       read_filter=read_filter,
+                                       read_filter=read_filter, filter_before_dedup=gate is not None,
                                        cut_windows=int(ps.get('reference_cut_windows', CUT_WINDOWS_DEFAULT)),
                                        min_cut_scores=int(ps.get('reference_min_cut', MIN_CUT_DEFAULT)))
                 if ref is None:
-                    raise ValueError(f'nuc: no usable molecules for the regularity reference of {ds.dataset_id}')
+                    out['regions'].pop(ds.dataset_id, None)
+                    out['datasets'].pop(ds.dataset_id, None)
+                    no_data(ds, f'nuc: no usable molecules for the regularity reference of {ds.dataset_id}')
+                    continue
                 out.setdefault('nucreg_reference', {})[ds.dataset_id] = ref.to_dict()
         return out
 
@@ -467,6 +491,8 @@ class NucModule(ScanModuleBase):
         if scope is None or scope[0] is not settings or scope[1] is not calibration:
             self._record_cache.clear()
             self._cache_scope = (settings, calibration)
+        if record.dataset_id in (calibration or {}).get('no_data', {}):
+            return None, None, None            # the filters left this dataset nothing to calibrate on: no output
         key = (record.dataset_id, record.input_index, record.record)
         if key not in self._record_cache:
             chemistry = self.__dict__.get('_chemistry_by_dataset', {}).get(record.dataset_id)
@@ -535,6 +561,8 @@ class NucModule(ScanModuleBase):
         geo_alias = []                     # (record, geo_mols index): the molecule's other records
         for ds in inputs.datasets:
             self._note_dataset_chemistry(ds)
+            if ds.dataset_id in (calibration or {}).get('no_data', {}):
+                continue                       # no nuc output for it (``calibrate``: the filters left it empty)
             cal = self._cal(calibration, ds.dataset_id)
             for i, path in enumerate(ds.paths):
                 with pysam.AlignmentFile(path, 'rb') as bam:
@@ -1226,7 +1254,7 @@ _REASON = {'carries': 1, 'absent': 2, 'no_call': 3, 'not_spanned': 4, 'partial':
 
 def nucreg_reference(paths, params, regularity, regions, *, n_population: int, n_windows: int, seed: int,
                      read_filter=None, cut_windows: int = CUT_WINDOWS_DEFAULT, min_cut_scores: int = MIN_CUT_DEFAULT,
-                     with_molecules: bool = False):
+                     with_molecules: bool = False, filter_before_dedup: bool = False):
     """The random-packing regularity reference (``fiberhmm.nuc.regularity.reference_scores``) of one dataset's
     calibration population: the hash-ranked primary records of ``paths`` in the calibration ``regions`` passing
     ``read_filter`` (``fiberhmm.nuc.thinning.load_population``). What ``calibrate`` records as ``nucreg_reference``;
@@ -1235,7 +1263,8 @@ def nucreg_reference(paths, params, regularity, regions, *, n_population: int, n
     from fiberhmm.nuc.regularity import reference_scores
     from fiberhmm.nuc.thinning import load_population
     mols, _frs, _s, _chem = load_population(list(paths), params, int(n_population), regions,
-                                            read_filter=read_filter, fiber_reads=False)
+                                            read_filter=read_filter, fiber_reads=False,
+                                            filter_before_dedup=filter_before_dedup)
     if not mols:
         return (None, []) if with_molecules else None
     ref = reference_scores(mols, regularity, n_windows=int(n_windows), seed=int(seed),

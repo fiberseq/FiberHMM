@@ -1415,7 +1415,7 @@ def load_region_evidence(
                 continue
             if read.mapping_quality < min_mapq:
                 continue
-            if record_gate is not None and not record_gate.keeps(read):
+            if record_gate is not None and not record_gate.keeps_evidence(read):
                 # fiberhmm-scan's read policy (3.3.1): FiberBrowser's read-track filters
                 continue
             if (
@@ -1441,8 +1441,8 @@ def load_region_evidence(
             record_sha256 = hashlib.sha256(
                 read.to_string().encode("utf-8")
             ).hexdigest()
-            if record_gate is not None and record_gate.transforms:
-                # Quality gates after identity: the record keeps its source SHA-256.
+            if record_gate is not None:
+                # Normalization and quality gates after identity: the record keeps its source SHA-256.
                 record_gate.transform(read, bam_path)
             occurrence_key = (
                 read.query_name,

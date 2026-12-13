@@ -40,32 +40,23 @@ def provenance(header):
     raise ValueError('signal-bam requires FIBERHMM-SIGNAL:v1 provenance with tag_schema=5')
 
 
-def keeps(read, filters):
-    """Unknown/malformed annotations obey the browser's unknown/unscored gate."""
-    status, structure = 'unknown', None
+def keeps(read, filters, header_provenance=None):
+    """Unknown/malformed annotations obey the browser's unknown/unscored gate.
+
+    One decoder with the read policy's signal filters (``read_filters.signal_status``, FiberBrowser's
+    ``parse_signal_tags``): a status conflict between ``bg``, ``me`` and ``db`` makes the record unknown and its
+    structure unscored. ``header_provenance``: the file's FIBERHMM-SIGNAL record (default: schema 5)."""
+    from .read_filters import _object, keeps_signal
+    flt = {k: bool(filters.get(k)) for k in FILTERS}
     try:
-        detail = json.loads(read.get_tag('me')) if read.has_tag('me') else {}
-        code = read.get_tag('bg') if read.has_tag('bg') else None
-        schema = detail.get('schema') if read.has_tag('me') and isinstance(detail, dict) else 5
-        if isinstance(detail, dict) and type(schema) is int and schema == 5:
-            status = CODES.get(code, detail.get('signal_status', 'unknown')) if code is None or type(code) is int else 'unknown'
-            if status not in CODES.values() or (code is not None and code not in CODES):
-                status = 'unknown'
-            if code is not None and detail.get('signal_status', status) != status:
-                status = 'unknown'
-            if read.has_tag('db') and (type(read.get_tag('db')) is not int or CODES.get(read.get_tag('db')) != status):
-                status = 'unknown'
-            st = detail.get('structure', {})
-            score = st.get('score') if isinstance(st, dict) else None
-            import math
-            if type(score) in (int, float) and math.isfinite(score):
-                structure = st.get('status')
-    except (ValueError, TypeError, KeyError, OverflowError):
-        pass
-    return not ((filters['hideBackground'] and status == 'background')
-                or (filters['excludeUnscored'] and status in ('unknown', 'unscored'))
-                or (filters['requireDetectable'] and status != 'detectable')
-                or (filters['requireStructure'] and structure != 'supported'))
+        detail = _object(read.get_tag('me')) if read.has_tag('me') else None
+    except (KeyError, ValueError, TypeError):
+        detail = None
+    if isinstance(detail, dict) and detail.get('schema') in (3, 4):
+        # a signal-BAM input carries schema 5 annotations only: an older record is unknown
+        return not (flt['excludeUnscored'] or flt['requireDetectable'] or flt['requireStructure'])
+    prov = header_provenance if header_provenance is not None else {'tag_schema': 5}
+    return keeps_signal(read, flt, prov)
 
 
 def materialize(datasets, folder, cancel=None):
@@ -101,11 +92,12 @@ def materialize(datasets, folder, cancel=None):
             filters = validate_spec(spec)
             for i, path in enumerate(spec['paths']):
                 with pysam.AlignmentFile(path, 'rb') as bam:
+                    prov = provenance(bam.header) if spec.get('input_type') == 'signal-bam' else None
                     for read in bam.fetch(until_eof=True):
                         if cancel is not None and cancel():
                             from .runner import ScanRefused
                             raise ScanRefused('scan cancelled while filtering signal evidence')
-                        if spec.get('input_type') != 'signal-bam' or keeps(read, filters):
+                        if spec.get('input_type') != 'signal-bam' or keeps(read, filters, prov):
                             yield spec['dataset_id'], i, read
     # Filtering changes evidence identity. Caller-supplied unfiltered IDs cannot identify it.
     clean = [{k: v for k, v in s.items() if k != 'content_ids'} for s in specs]

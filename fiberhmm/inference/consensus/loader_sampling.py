@@ -46,7 +46,7 @@ def scan(paths, region, minimum_mapq, record_gate=None):
                     continue
                 if read.is_unmapped or read.is_secondary or read.is_supplementary or read.mapping_quality < minimum_mapq:
                     continue
-                if record_gate is not None and not record_gate.keeps(read):
+                if record_gate is not None and not record_gate.keeps_evidence(read):
                     continue
                 rows.append((read.query_name, read.reference_start, read.reference_end))
     return seen, rows

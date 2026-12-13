@@ -233,15 +233,34 @@ def header_chemistry(header) -> Optional[str]:
 
 def state_at(read, type_id: str, chrom: str, start: int, end: Optional[int] = None, *, header=None,
              settings: Optional[Mapping[str, Any]] = None, chemistry: Optional[str] = None,
-             nucleosomes: str = 'scan') -> str:
+             nucleosomes: str = 'scan', read_policy: Optional[Mapping[str, Any]] = None, path=None) -> str:
     """The state of a transferable feature type on one record at ``[start, end)`` (see the module docstring).
-    For many records of one BAM, build one :class:`StateReader` and call its ``state_at``."""
+    For many records of one BAM, build one :class:`StateReader` and call its ``state_at``.
+
+    ``read_policy``: a scan read policy (``{'filters': {...}}``, e.g. a scan manifest's ``read_policy``, or the
+    filters mapping itself), read as the scan reads it: a record the policy leaves out is ``'.'`` (not measured),
+    and the policy's quality gates apply to a copy of the record first (the caller's record is not changed).
+    ``path``: the record's BAM, for FIRE-scored quality gates. Default None: the record as it is (3.3.1)."""
+    if read_policy is not None:
+        from .reads import passes, record_gate, resolve_read_policy
+        filters = read_policy.get('filters', read_policy) if isinstance(read_policy, Mapping) else None
+        if not isinstance(filters, Mapping):
+            raise ValueError('state_at: read_policy must be a read policy or its filters mapping')
+        filters = resolve_read_policy({'filters': dict(filters)})['filters']
+        if not passes(read, filters):
+            return '.'
+        gate = record_gate(filters, [path] if path else ())
+        if gate is not None:
+            import pysam
+            read = pysam.AlignedSegment.fromstring(read.to_string(), read.header)
+            gate.transform(read, path)
     reader = StateReader(header if header is not None else read.header, settings=settings, chemistry=chemistry,
                          nucleosomes=nucleosomes)
     return reader.state_at(read, type_id, chrom, start, end)
 
 
 def state_at_hit(read, hit: Mapping[str, Any], **kw) -> str:
-    """``state_at`` at a scan hit (a ``hits.tsv.bgz`` row or a :class:`fiberhmm.scan.types.Hit`)."""
+    """``state_at`` at a scan hit (a ``hits.tsv.bgz`` row or a :class:`fiberhmm.scan.types.Hit`); pass the scan's
+    ``read_policy=manifest['read_policy']`` to read the record as that scan did."""
     get = hit.get if isinstance(hit, Mapping) else (lambda k: getattr(hit, k))
     return state_at(read, get('type'), get('chrom'), int(get('start')), int(get('end')), **kw)

@@ -74,7 +74,9 @@ def normalize_filters(filters: Mapping) -> dict:
     for g in quality:
         if not isinstance(g, Mapping) or set(g) - {'layer', 'quality_name', 'min_value'}:
             raise ValueError('read_policy.filters.quality entries are {layer, quality_name, min_value}')
-        layer = g.get('layer') or '*'
+        layer = g.get('layer')
+        if layer is None or layer == '':
+            layer = '*'          # absent, null or empty: every layer (FiberBrowser sends ``layer or '*'``)
         name = g.get('quality_name')
         value = g.get('min_value', 0)
         if not isinstance(layer, str) or not isinstance(name, str) or not name:
@@ -840,6 +842,55 @@ def _rewrite_ma(read, tags, gates, fire_file: bool, legacy, protect_msp: bool = 
     replace_read_tags(read, updates)
 
 
+def _drop_incompatible_sections(read, tags) -> None:
+    """Drop the nuc/msp sections whose quality spec differs from the first section of their name (FiberBrowser's
+    ``ma_call_arrays`` and the gate's counts ignore them), with their AQ bytes and AN names."""
+    ma_tag, aq_tag, an_tag = tags
+    ma = str(read.get_tag(ma_tag))
+    if not ma_tag_is_spec(ma):
+        return
+    pieces = ma.split(';')
+    sections = [_Section(p) if p else None for p in pieces[1:]]
+    first: Dict[str, str] = {}
+    drop = []
+    for s in sections:
+        if s is None:
+            drop.append(False)
+            continue
+        spec = first.setdefault(s.name, s.spec)
+        drop.append(s.name in ('nuc', 'msp') and spec != s.spec)
+    if not any(drop):
+        return
+    aq = _byte_list(read.get_tag(aq_tag)) if read.has_tag(aq_tag) else []
+    an = None
+    if read.has_tag(an_tag) and isinstance(read.get_tag(an_tag), str):
+        an = read.get_tag(an_tag).split(',') if read.get_tag(an_tag) else []
+    new_pieces, out_aq, out_an = [pieces[0]], [], []
+    cursor = slot = 0
+    for piece, s, gone in zip(pieces[1:], sections, drop):
+        if s is None:
+            new_pieces.append(piece)
+            continue
+        n_bytes = len(s.spec) * sum(1 for _t, ok, _a, _b in s.valid if ok)
+        n_slots = len(s.valid)
+        if not gone:
+            new_pieces.append(piece)
+            out_aq.extend(aq[cursor:cursor + n_bytes])
+            if an is not None:
+                out_an.extend(an[slot:slot + n_slots])
+        cursor += n_bytes
+        slot += n_slots
+    out_aq.extend(aq[cursor:])
+    updates = {ma_tag: (';'.join(new_pieces), 'Z')}
+    if read.has_tag(aq_tag):
+        updates[aq_tag] = (array.array('B', out_aq), None) if out_aq else None
+    if an is not None:
+        out_an.extend(an[slot:])
+        updates[an_tag] = (','.join(out_an), 'Z') if any(n not in ('', '.') for n in out_an) else None
+    from fiberhmm.io.ma_tags import replace_read_tags
+    replace_read_tags(read, updates)
+
+
 def _byte_list(value) -> list:
     """A quality tag's values, or [] for a scalar or string (a malformed tag has no quality evidence)."""
     if value is None or isinstance(value, (str, bytes, int, float)):
@@ -898,8 +949,17 @@ class RecordGate:
         self.paths = [str(p) for p in paths]
         self.call_rule = self.min_footprints > 0 or self.uncalled == 'exclude' or self.min_fp_quality > 0
         self._headers: Dict[int, tuple] = {}
-        self._digests: Optional[Dict[str, str]] = None
+        self._digests: Optional[Dict[str, List[str]]] = None
         self._fire: Dict[str, bool] = {}
+        import threading
+        self._lock = threading.Lock()
+
+    def receipt(self) -> dict:
+        """The gate's filters that differ from their defaults, canonical (what evidence provenance records)."""
+        values = dict(min_footprints=self.min_footprints, uncalled=self.uncalled, min_fp_quality=self.min_fp_quality,
+                      signal=self.signal, quality=self.quality, qcfail=self.qcfail,
+                      consensus_duplicates=self.consensus_duplicates)
+        return {k: v for k, v in values.items() if v != FILTER_DEFAULTS[k]}
 
     @property
     def filters_records(self) -> bool:
@@ -926,8 +986,6 @@ class RecordGate:
             from fiberhmm.inference.chimeras import is_marked_chimera
             if not is_marked_chimera(read):
                 return False
-        if self.consensus_duplicates == 'exclude' and read.is_duplicate:
-            return False
         ctx = self._context(read.header)
         if self.signal and not keeps_signal(read, self.signal, ctx['provenance']):
             return False
@@ -940,17 +998,31 @@ class RecordGate:
             return False
         return True
 
+    def keeps_evidence(self, read) -> bool:
+        """``keeps`` for the consensus loaders (fp and nfr evidence, ``load_bam_payload``, the sampling scan), which
+        admit duplicates unless ``consensus_duplicates`` is 'exclude'. Other readers follow their own duplicate
+        rule (the read policy's ``duplicates``, peaks' ``include_duplicates``)."""
+        if self.consensus_duplicates == 'exclude' and read.is_duplicate:
+            return False
+        return self.keeps(read)
+
     def _fire_file(self, header, path=None) -> bool:
         if path is None:
             if self._digests is None:
-                import pysam
-                self._digests = {}
-                for p in self.paths:
-                    try:
-                        with pysam.AlignmentFile(p, 'rb', check_sq=False) as bam:
-                            self._digests.setdefault(hashlib.sha256(str(bam.header).encode()).hexdigest(), []).append(p)
-                    except (OSError, ValueError):
-                        continue
+                # Gates are shared within a process (reads.record_gate): build the header map privately and publish
+                # it whole, under a lock, so a concurrent lookup never reads a partial map.
+                with self._lock:
+                    if self._digests is None:
+                        import pysam
+                        digests: Dict[str, List[str]] = {}
+                        for p in self.paths:
+                            try:
+                                with pysam.AlignmentFile(p, 'rb', check_sq=False) as bam:
+                                    digests.setdefault(hashlib.sha256(str(bam.header).encode()).hexdigest(),
+                                                       []).append(p)
+                            except (OSError, ValueError):
+                                continue
+                        self._digests = digests
             ctx = self._context(header)
             if 'fire' not in ctx:
                 # A record without its file (a calibration sample): the files with its header. Files sharing a header
@@ -973,21 +1045,72 @@ class RecordGate:
             self._fire[key] = file_fire_status(path)
         return self._fire[key]
 
+    def needs_fire_verdict(self) -> bool:
+        """Whether a gate reads the file's FIRE verdict: one on msp/fire intervals that names a score the verdict
+        renames or derives (aq, hq) or a generic byte (q0, q1, ...). A wildcard gate on another name (``*/tq``) acts
+        the same in FIRE and other files, so it needs no verdict (and no refusal of ambiguous files)."""
+        for g in self.quality:
+            if not (_layer_matches(g['layer'], 'msp') or _layer_matches(g['layer'], 'fire')):
+                continue
+            name = g['quality_name']
+            if name in (FIRE_QUALITY, NON_FIRE_MSP_QUALITY) or re.fullmatch(r'q\d+', name):
+                return True
+            if g['layer'] != '*':
+                return True      # a named msp/fire gate on a missing name fails closed either way, but stay exact
+        return False
+
     def nq_gate(self) -> int:
         """The footprint nq floor of the nuc/nq gates (0: none): FiberBrowser hides such footprints from a read's
         tiling, leaving their span unmeasured (``fiberhmm.scan.peaks_reads.compact_rows`` applies it there)."""
         first = next((g for g in self.quality if _layer_matches(g['layer'], 'nuc') and g['quality_name'] == 'nq'), None)
         return first['min_value'] if first else 0
 
+    def quality_emptied(self, read) -> bool:
+        """Whether the nq gate removes every footprint of the record (all scored, all below it): the read track then
+        draws no row for it, so it measures nothing (peaks gives it no tile, the survey no callable coverage)."""
+        floor = self.nq_gate()
+        if not floor:
+            return False
+        ctx = self._context(read.header)
+        try:
+            arrays = ma_call_arrays(_read_ma_tags(read, ctx['frame']), read_length=read.query_length or 0,
+                                    is_reverse=bool(read.is_reverse))
+            if 'nuc' in arrays:
+                starts, _lengths, quals = arrays['nuc']
+            else:
+                starts, _lengths = _array_pair(read, 'ns', 'nl')
+                quals = _byte_list(read.get_tag('nq')) if read.has_tag('nq') else None
+        except (KeyError, ValueError, TypeError, AttributeError):
+            return False
+        if starts is None or not len(starts) or quals is None or len(quals) != len(starts):
+            return False
+        return all(int(q) < floor for q in quals)
+
+    def normalize(self, read) -> None:
+        """Make a gated record's MA what FiberBrowser's read track reads, in place (after the record's identity is
+        taken), so every module reads the calls the gate counted: an MA FiberHMM's parser rejects beside an Ma gives
+        way to the Ma, and a repeated nuc/msp section with another quality spec (which the read track and the gate
+        ignore) is dropped with its AQ bytes and AN names. A record the rules leave alone is not touched."""
+        from fiberhmm.io.ma_tags import replace_read_tags
+        try:
+            if read.has_tag('MA') and read.has_tag('Ma') and not ma_tag_is_spec(str(read.get_tag('MA'))):
+                replace_read_tags(read, {t: None for t in ('MA', 'AQ', 'AN') if read.has_tag(t)})
+            for tags in (('MA', 'AQ', 'AN'), ('Ma', 'Aq', 'An')):
+                if read.has_tag(tags[0]):
+                    _drop_incompatible_sections(read, tags)
+        except (KeyError, ValueError, TypeError, AttributeError):
+            return
+
     def transform(self, read, path=None, skip_nuc_nq: bool = False) -> None:
-        """Apply the quality gates to ``read`` in place (MA/Ma groups, and the legacy tags readers fall back to).
-        ``skip_nuc_nq``: leave the nucleosome calls to the caller's own nq gate (``nq_gate``)."""
+        """Apply the quality gates to ``read`` in place (MA/Ma groups, and the legacy tags readers fall back to),
+        after ``normalize``. ``skip_nuc_nq``: leave the nucleosome calls to the caller's own nq gate (``nq_gate``)."""
+        self.normalize(read)
         if not self.transforms:
             return
         from fiberhmm.scan.peaks_reads import legacy_frame
         header = read.header
         ctx = self._context(header)
-        needs_fire = any(_layer_matches(g['layer'], 'msp') or _layer_matches(g['layer'], 'fire') for g in self.quality)
+        needs_fire = self.needs_fire_verdict()
         fire_file = self._fire_file(header, path) if needs_fire else False
         if 'legacy' not in ctx:
             ctx['legacy'] = legacy_frame(header)

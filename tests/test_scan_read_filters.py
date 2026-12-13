@@ -316,7 +316,9 @@ def test_scan_key_and_manifest_carry_the_filters(tmp_path):
 
 
 def test_filters_change_module_inputs_in_workers(tmp_path):
-    """peaks and nuc read fewer records under min_footprints, the same with one process or several."""
+    """peaks and the callable territory read fewer records under min_footprints, the same with one process or
+    several. (The synthetic BAM gives nuc no calibration molecules; every module is asserted on its own on the DddA
+    locus: test_each_key_reaches_the_modules_in_workers.)"""
     from fiberhmm.scan.tables import read_all
     base = _scan(tmp_path, 'base')
     one = _scan(tmp_path, 'one', {'min_footprints': 56, 'uncalled': 'exclude'})
@@ -424,24 +426,47 @@ def locus_default(tmp_path_factory, locus_variant):
     return _locus_scan(out, locus_variant)
 
 
-@pytest.mark.parametrize('filters', [
-    {'min_fp_quality': 200},
-    {'signal': {'hideBackground': True}},
-    {'quality': [{'layer': 'nuc', 'quality_name': 'nq', 'min_value': 100},
-                 {'layer': 'tf', 'quality_name': 'tq', 'min_value': 100}]},
-], ids=['min_fp_quality', 'signal', 'quality'])
-def test_each_key_reaches_the_modules_in_workers(tmp_path, locus_variant, locus_default, filters):
+# The modules each key must change on the locus (audit 63 A-M7: every module asserted on its own, not "some table
+# changed"). Keys that drop records change every module and the callable territory; quality keys change the
+# modules that read the gated calls (fp finds TF footprints in the deamination lattice, not in MA calls: its loader's
+# quality propagation is asserted in test_quality_keys_reach_the_consensus_loader).
+EVERY = ('callable', 'fp', 'nfr', 'nuc', 'peaks')
+CALLS = ('nfr', 'nuc', 'peaks')
+
+
+@pytest.mark.parametrize('filters,modules', [
+    ({'min_fp_quality': 200}, CALLS),
+    ({'signal': {'hideBackground': True}}, EVERY),
+    ({'quality': [{'layer': 'nuc', 'quality_name': 'nq', 'min_value': 100},
+                  {'layer': 'tf', 'quality_name': 'tq', 'min_value': 100}]}, CALLS),
+    ({'min_footprints': 20, 'uncalled': 'exclude'}, EVERY),
+], ids=['min_fp_quality', 'signal', 'quality', 'min_footprints'])
+def test_each_key_reaches_the_modules_in_workers(tmp_path, locus_variant, locus_default, filters, modules):
     one = _locus_scan(tmp_path / 'one', locus_variant, filters)
     many = _locus_scan(tmp_path / 'many', locus_variant, filters, cores=3)
     assert _tables(one) == _tables(many)
     base = _tables(locus_default)
     mine = _tables(one)
-    changed = [k for k in base if base[k] != mine.get(k)]
-    assert changed, 'the filter changed nothing'
+    changed = {k.split('/')[0].replace('.tsv.bgz', '') for k in base if base[k] != mine.get(k)}
+    assert set(modules) <= changed, (filters, sorted(changed))
     m0, m1 = (json.loads((d / 'manifest.json').read_text()) for d in (locus_default, one))
     assert m0['scan_id'] != m1['scan_id']
     for key, value in filters.items():
         assert m1['read_policy']['filters'][key] == value
+
+
+def test_quality_keys_reach_the_consensus_loader(locus_variant):
+    """fp and nfr's evidence loader reads the gated calls: the nq gate removes nucleosome intervals there."""
+    from fiberhmm.inference.consensus.bam import load_bam_payload
+    ds = [dict(dataset_id='x', paths=[locus_variant])]
+    region = dict(chrom='chr1', start=500, end=5000)
+
+    def nucs(gate=None):
+        payload = load_bam_payload(ds, region, record_gate=gate)
+        return sum(len(u['raw_nuc_intervals']) for s in payload['strata'] for u in s['units'])
+    full = nucs()
+    for filters in ({'quality': [{'layer': 'nuc', 'quality_name': 'nq', 'min_value': 100}]}, {'min_fp_quality': 200}):
+        assert nucs(record_gate(filters, [locus_variant])) < full, filters
 
 
 def test_annotated_bam_keeps_the_source_calls(tmp_path, locus_variant):

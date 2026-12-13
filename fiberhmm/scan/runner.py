@@ -266,11 +266,17 @@ def _units_block(units: Sequence[ScanUnit], info: Mapping[str, Any]) -> dict:
     return block
 
 
-def _module_block(name, mod, settings, calibration_sha) -> dict:
+def _module_block(name, mod, settings, calibration_sha, policy=None) -> dict:
     decls = mod.feature_types()
+    load_policy = mod.load_policy(settings)
+    if policy is not None and 'min_fp_quality' in load_policy:
+        # The loading receipt names the footprint quality floor the module actually reads with: the read policy's
+        # (a module's own value is the floor without one). Not part of the scan ID.
+        load_policy = dict(load_policy, min_fp_quality=max(int(load_policy['min_fp_quality'] or 0),
+                                                           int(policy['filters'].get('min_fp_quality', 0))))
     return dict(version=mod.version, experimental=bool(mod.experimental), reconcile=mod.reconcile,
                 max_support_bp=int(mod.max_support_bp), settings=settings,
-                settings_hash=I.settings_hash(settings), load_policy=mod.load_policy(settings),
+                settings_hash=I.settings_hash(settings), load_policy=load_policy,
                 feature_types=[d.to_json() for d in decls],
                 columns=dict(hits=mod.hit_columns(), states=mod.state_columns(), molecules=mod.scalar_names()),
                 ma_groups=[g.to_json() for g in mod.active_ma_groups(settings)], native_tables=list(mod.native_tables),
@@ -617,7 +623,7 @@ def _manifest_core(resolved, contigs, units, units_info, mods, policy, cal_shas)
                     reference=dict(contigs=[[c, n] for c, n in contigs], contigs_sha256=I.contigs_sha256(contigs)),
                     frame=_frame_of(resolved), datasets=datasets, read_policy=policy,
                     units=_units_block(units, units_info),
-                    modules={n: _module_block(n, m, s, cal_shas.get(n)) for n, m, s in mods})
+                    modules={n: _module_block(n, m, s, cal_shas.get(n), policy) for n, m, s in mods})
     manifest['scan_id'] = scan_id_of(manifest)
     return manifest
 

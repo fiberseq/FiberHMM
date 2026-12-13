@@ -4,6 +4,7 @@ from copy import copy, deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 import hashlib
+import json
 HARMONIZATION_MODE='call_harmonization'
 STAGED_MODE='staged_native_families'
 RECALLER_MODE='lattice_recaller'
@@ -173,6 +174,11 @@ def load_bam_payload(datasets, region, options=None, progress=None, *, loader_sa
     result['input_files']=[dict(dataset_id=k,path=str(Path(p).resolve()),size=Path(p).stat().st_size,
         mtime_ns=Path(p).stat().st_mtime_ns) for k,ds in rows.items() for p in ds.paths]
     for source in result['strata']: source['model_manifest']['chemistry_resolution']=chemistry_records[source['dataset_id']]
+    if record_gate is not None:
+        # The read-policy filters the evidence was loaded under (only when there are any: unfiltered evidence keeps
+        # 3.3.1's manifest). check_saved_evidence refuses to reuse it under other filters.
+        receipt=record_gate.receipt()
+        for source in result['strata']: source['model_manifest']['read_filters']=receipt
     return result
 
 
@@ -356,7 +362,7 @@ def _recorded_cpg_masks(ds):
 DAF_EVIDENCE_ORDER = 'ry,md,mm'
 
 
-def check_saved_evidence(payload, options):
+def check_saved_evidence(payload, options, record_gate=None):
     """Refuse saved evidence prepared under other replay policies than this run's.
 
     Evidence (``--evidence``, ``--resume``, transfer) carries lattices and
@@ -369,6 +375,8 @@ def check_saved_evidence(payload, options):
     Evidence written before FiberHMM 3.3.0 records no CpG policy (it used the
     methylated-only rule); reload it from the BAMs. Unrecorded Hia5 replay
     policies were conservative, which is still fiberhmm-call's default.
+    Evidence loaded under read-policy filters (``model_manifest.read_filters``, FiberHMM 3.3.2) must be reused
+    under the same filters (``record_gate``; the CLIs pass none, so they refuse it).
     DddB evidence must record the DAF evidence order (``daf_evidence_order``,
     :data:`DAF_EVIDENCE_ORDER`); before 3.3.0 the loader read MM/ML before MD.
     Strata without the BAM loader's receipt (``model_manifest`` with the
@@ -376,7 +384,16 @@ def check_saved_evidence(payload, options):
     from fiberhmm.inference.fused_stages import resolve_nuc_recall_policy
     explicit = ddda_cpg_mask_explicit(options['input'])
     seen = None
+    expected_filters = record_gate.receipt() if record_gate is not None else None
     for label, chemistry, manifest in dataset_preparations(payload):
+        recorded_filters = manifest.get('read_filters') or None
+        if recorded_filters != (expected_filters or None):
+            # Evidence loaded under read-policy filters (fiberhmm-scan, FiberBrowser, load_bam_payload's record_gate)
+            # is another population: never reuse it unfiltered, or under other filters.
+            raise ValueError(f'{label}: saved evidence was loaded under read filters '
+                f'{json.dumps(recorded_filters, sort_keys=True) if recorded_filters else "none"}, this run reads '
+                f'{json.dumps(expected_filters, sort_keys=True) if expected_filters else "none"}. Reload the evidence '
+                'from the BAMs (the fiberhmm-consensus CLI takes no read filters: use fiberhmm-scan or the Python API).')
         if 'emissions_sha256' not in manifest:
             continue
         if chemistry == 'ddda':
@@ -498,7 +515,9 @@ def _load_payload_once(state,request,options,progress):
                         for key in removed:unit.pop(key,None)
                     else:
                         if replayed is not None:before_replay[unit['unit_id']]=dict(unit)
-                        lookup[str(read.record_sha256)].append((read,unit))
+                        # (file, record SHA-256): identical records of two files are distinct evidence, and the file
+                        # decides the read-policy transform the replay must repeat
+                        lookup[(int(getattr(read,'input_index',0) or 0),str(read.record_sha256))].append((read,unit))
                 replay_names={r.name for matches in lookup.values() for r, _ in matches} if replayed is not None else None
                 found=set()
                 _,_,context_size,mode,_,_=_chemistry_runtime(runtime,chemistry,allow_population=True)
@@ -533,11 +552,11 @@ def _load_payload_once(state,request,options,progress):
                         topology_replay=topology_replay or call_policy=='topology'
                         cached_file=alignment_cache.get(input_index,{}) if alignment_cache is not None else None
                         cached_keys={id(a):k for k,a in cached_file.items()} if cached_file is not None else None
-                        alignments=(a for k,a in cached_file.items() if k in lookup) if cached_file is not None else bam.fetch(actual,lo,hi)
+                        alignments=(a for k,a in cached_file.items() if (input_index,k) in lookup) if cached_file is not None else bam.fetch(actual,lo,hi)
                         for alignment in alignments:
                             if alignment.is_secondary or alignment.is_supplementary:continue
                             if replay_names is not None and alignment.query_name not in replay_names:continue
-                            key=cached_keys[id(alignment)] if cached_keys is not None else hashlib.sha256(alignment.to_string().encode()).hexdigest()
+                            key=(input_index,cached_keys[id(alignment)] if cached_keys is not None else hashlib.sha256(alignment.to_string().encode()).hexdigest())
                             if key not in lookup or key in found:continue
                             if request.get('_record_gate') is not None and cached_keys is None:
                                 # the scan read policy's quality gates, as the evidence load applied them
@@ -595,9 +614,8 @@ def _load_payload_once(state,request,options,progress):
                     # replay cache. Drop the whole SAM record (sequence, MM/ML, every tag) now, so a
                     # sampled load holds only alignments still waiting for replay (e.g. DAF
                     # duplicates that may become representatives in a later tranche).
-                    for cached_file in alignment_cache.values():
-                        for key in found:
-                            cached_file.pop(key,None)
+                    for input_index,key in found:
+                        alignment_cache.get(input_index,{}).pop(key,None)
                 units,diagnostics=_exclude_recall_failures(units,recall_excluded,ds.label,diagnostics)
                 if replayed is not None:
                     for unit in units:

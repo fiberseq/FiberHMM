@@ -27,7 +27,7 @@ from test_call_resume import same_size_variant  # noqa: E402
 TIMING = {'seconds', 'numerical_environment', 'native_timings', 'timings'}
 
 
-def make_windows_bam(path, n_windows=3, reads=30, seed=2):
+def make_windows_bam(path, n_windows=3, reads=30, seed=2, prefix=''):
     """DddA reads over ``n_windows`` loci, each with shared protected footprints and matching native tf calls."""
     from fiberhmm.io.bam_header import append_chemistry
     rng = random.Random(seed)
@@ -44,7 +44,7 @@ def make_windows_bam(path, n_windows=3, reads=30, seed=2):
                 b = ref[start+q]
                 if b == 'C' and not (fp and fp[0] <= start+q-base < fp[1]) and rng.random() < .85: b = 'Y'
                 seq.append(b)
-            r = pysam.AlignedSegment(header); r.query_name = f'w{w}_r{i}'; r.query_sequence = ''.join(seq)
+            r = pysam.AlignedSegment(header); r.query_name = f'{prefix}w{w}_r{i}'; r.query_sequence = ''.join(seq)
             r.reference_id = 0; r.reference_start = start; r.mapping_quality = 60; r.cigarstring = '600M'
             r.set_tag('st', 'CT')
             r.set_tag('MA', '600;msp.:1-600'+(f';tf.:{fp[0]-(start-base)+1}-{fp[1]-fp[0]}' if fp else ''))

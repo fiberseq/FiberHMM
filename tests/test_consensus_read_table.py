@@ -337,27 +337,38 @@ def test_nfr_states_without_any_joined_read_fail(deep, crossfit_run, tmp_path):
 
 
 # ----------------------------------------------------------------------------------------------- memory
+def _window_peaks(tmp_path, bam, tag):
+    """Peak traced allocation of a 2- and an 8-window batch over one input."""
+    peak = {}
+    for n in (2, 8):
+        bed = tmp_path/f'w{tag}_{n}.bed'
+        bed.write_text(''.join(f'chr1\t{1100+2000*w}\t{1700+2000*w}\tw{w+1}\n' for w in range(n)))
+        tracemalloc.start()
+        with redirect_stdout(io.StringIO()):
+            main(['--bam', str(bam), '--bed', str(bed), '--no-bam', '--cores', '1', '--window-jobs', '1', '--read-table',
+                  '--output', str(tmp_path/f'out{tag}_{n}')])
+        peak[n] = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+    return peak
+
+
 def test_window_memory_does_not_grow_with_window_count(tmp_path):
     """Peak traced Python allocation of an in-process batch (one window at a time, read tables on) is set by the
     largest window, not by how many windows the BED has; the merged tables stream one window at a time."""
-    # Two independent repetitions (different reads, so no cache carries over), each the 2- then 8-window pair; the
-    # peak per window count is the smaller of the two. A one-off, process-wide allocation can land in any traced
-    # run: CPython's interned-string table (pathlib interns every path part) doubles in a single ~10 MB allocation
-    # when the suite's interned count crosses a power of two. That happens at most once across the four runs.
-    runs = {2: [], 8: []}
+    # Each input (different reads and read names, so no name-keyed cache carries over) is measured as its own 2- then
+    # 8-window pair, and the ratio is taken per input, never across inputs (audit 63 A-M8: 3.3.1 took each window
+    # count's minimum over different inputs, which could pair one input's 8 windows with another's 2 windows).
+    # A one-off, process-wide allocation can land in any traced run: CPython's interned-string table (pathlib
+    # interns every path part) doubles in a single ~10 MB allocation when the suite's interned count crosses a power
+    # of two, at most once. So an input whose ratio is high is measured again: growth that repeats is real.
+    runs = {}
     for rep, seed in enumerate((9, 10)):
-        bam = make_windows_bam(tmp_path/f'in{rep}.bam', n_windows=8, reads=30, seed=seed)
-        for n in (2, 8):
-            bed = tmp_path/f'w{n}.bed'
-            bed.write_text(''.join(f'chr1\t{1100+2000*w}\t{1700+2000*w}\tw{w+1}\n' for w in range(n)))
-            tracemalloc.start()
-            with redirect_stdout(io.StringIO()):
-                main(['--bam', str(bam), '--bed', str(bed), '--no-bam', '--cores', '1', '--window-jobs', '1', '--read-table',
-                      '--output', str(tmp_path/f'out{rep}_{n}')])
-            runs[n].append(tracemalloc.get_traced_memory()[1])
-            tracemalloc.stop()
-    peaks = {n: min(v) for n, v in runs.items()}
-    assert peaks[8] < 1.35*peaks[2], runs
+        bam = make_windows_bam(tmp_path/f'in{rep}.bam', n_windows=8, reads=30, seed=seed, prefix=f's{seed}_')
+        peak = _window_peaks(tmp_path, bam, rep)
+        if peak[8] >= 1.35*peak[2]:
+            peak = dict(_window_peaks(tmp_path, bam, f'{rep}again'), first=peak)
+        runs[seed] = peak
+        assert peak[8] < 1.35*peak[2], runs
 
 
 def test_max_memory_gb_lowers_window_concurrency(monkeypatch):

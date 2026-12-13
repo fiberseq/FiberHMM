@@ -155,7 +155,7 @@ def iter_records(bam, chrom: str, start: int, end: int, filters: Mapping
     only for records that pass."""
     seen: Dict[str, int] = {}
     gate = _policy_gate(filters)
-    transform = gate is not None and gate.transforms
+    transform = gate is not None          # normalize, then the quality gates (a no-op without them)
     path = _bam_path(bam) if transform else None
     for read in bam.fetch(chrom, max(0, start), end):
         if not passes(read, filters):
@@ -164,7 +164,8 @@ def iter_records(bam, chrom: str, start: int, end: int, filters: Mapping
         occ = seen.get(sha, 0)
         seen[sha] = occ + 1
         if transform:
-            # Quality gates drop intervals the read track hides; identity is the source record's (computed above).
+            # Quality gates drop intervals the read track hides, after the MA the read track reads is chosen
+            # (RecordGate.normalize); identity is the source record's (computed above).
             gate.transform(read, path)
         yield read, sha, occ
 
@@ -193,6 +194,7 @@ def unit_survey(datasets: Sequence[Dataset], unit: ScanUnit, read_policy: Mappin
     import pysam
     from fiberhmm.inference.chimeras import is_marked_chimera
     filters = read_policy['filters']
+    gate = _policy_gate(filters)
     min_mol = int(read_policy['callable_min_molecules'])
     zone_start, zone_end = unit.zone_start, unit.zone_end
     zlen = zone_end - zone_start
@@ -216,6 +218,8 @@ def unit_survey(datasets: Sequence[Dataset], unit: ScanUnit, read_policy: Mappin
                         chimeras_skipped += 1
                     if not passes(read, filters) or not has_annotations(read):
                         continue
+                    if gate is not None and gate.quality_emptied(read):
+                        continue          # the nq gate removes every footprint: the read track measures nothing
                     # Aligned blocks lie within the alignment: one outside the zone adds nothing.
                     if read.reference_end is None or read.reference_end <= zone_start or read.reference_start >= zone_end:
                         continue

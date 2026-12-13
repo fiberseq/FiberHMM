@@ -247,7 +247,51 @@ QC-fail and supplementary records are exempt from the first three. Every
 module (`fp`, `nfr`, `peaks`, `nuc`) and calibration reads through them. At
 their defaults they are left out of the manifest's read policy, so a default
 scan keeps the scan ID of FiberHMM 3.3.0; any other value is part of the scan
-ID, and `--continue` refuses a scan made with other filters.
+ID, and `--continue` refuses a scan made with other filters. FiberHMM never
+filters by default: with no read policy, or with every key at its default, a
+scan and the consensus loaders give exactly what FiberHMM 3.3.1 gave.
+
+Under any of these filters, FiberHMM 3.3.2 also:
+
+- reads the record's `MA` as the read track does: an `MA` FiberHMM cannot
+  parse gives way to an `Ma` beside it, and a repeated `nuc` or `msp` section
+  with another quality spec (which the read track ignores) is left out, with
+  its `AQ` bytes and `AN` names;
+- gives no row and no callable coverage to a record whose every footprint the
+  `nq` gate removes (the read track draws no row for it);
+- treats a dataset the filters leave without calibration molecules as no
+  data: `nuc` records it under `no_data` in its calibration record and writes
+  nothing for it, and the other datasets and modules go on. Without filters, an
+  empty dataset still stops the scan.
+
+### What the filters leave as they are
+
+These differences from the read track are intended (FiberBrowser shows them
+the same way where it calls FiberHMM):
+
+- **A low-quality nucleosome becomes an open gap.** A quality gate removes a
+  call. The read track and `peaks` leave the stretch it covered unmeasured;
+  `nfr`, the transferable states and `fiberhmm-assoc` read it as linker. To
+  keep such nucleosomes, lower the gate.
+- **MSP-only records keep their MSPs.** A record whose footprints are the
+  stretches between its MSPs (no `MA` nuc group, no `ns`/`nl`) keeps every
+  MSP under an `msp`/`fire` gate: dropping one would turn an accessible
+  stretch into a footprint. Readers that take its MSPs directly see them all.
+- **Min footprints 0 with a quality floor.** With `min_footprints` 0 and
+  `min_fp_quality` above 0, a record none of whose scored footprints reaches
+  the floor is dropped, even when it carries TF calls that the read track
+  still shows through its TF layer.
+
+### Filtered evidence outside a scan
+
+`fiberhmm.inference.consensus.bam.load_bam_payload(..., record_gate=gate)`
+(a gate from `fiberhmm.scan.reads.record_gate(filters, paths)`) loads
+consensus evidence under the same filters and records them in each
+stratum's `model_manifest.read_filters`. `fiberhmm-consensus` and
+`fiberhmm-transfer` take no read filters, and refuse saved evidence that was
+loaded under filters (`--evidence`, `--resume`); reload it from the BAMs.
+`fiberhmm.scan.states.state_at(..., read_policy=manifest['read_policy'])`
+reads a record as that scan did: a record the policy leaves out is `.`.
 
 ## Signal-BAM inputs
 
