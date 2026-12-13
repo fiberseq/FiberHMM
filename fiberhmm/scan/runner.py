@@ -293,6 +293,8 @@ def scan_id_of(manifest: Mapping[str, Any]) -> str:
            manifest['read_policy'], units,
            {n: [m['version'], m['settings_hash'], (m.get('calibration') or {}).get('digest')]
             for n, m in sorted(manifest['modules'].items())}]
+    if manifest.get('read_rules') is not None:
+        key.append({'read_rules': manifest['read_rules']})   # filtered scans: 3.3.2's rules give another scan ID
     return I.digest(key, 16)
 
 
@@ -642,6 +644,8 @@ def _manifest_core(resolved, contigs, units, units_info, mods, policy, cal_shas)
                     frame=_frame_of(resolved), datasets=datasets, read_policy=policy,
                     units=_units_block(units, units_info),
                     modules={n: _module_block(n, m, s, cal_shas.get(n), policy) for n, m, s in mods})
+    if read_rules(policy) is not None:
+        manifest['read_rules'] = read_rules(policy)       # filtered scans only: unfiltered manifests are 3.3.1's
     manifest['scan_id'] = scan_id_of(manifest)
     return manifest
 

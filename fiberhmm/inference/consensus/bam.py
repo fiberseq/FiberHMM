@@ -511,7 +511,7 @@ def _load_payload_once(state,request,options,progress):
                 # Under read-policy filters, (file, record SHA-256): identical records of two files are distinct
                 # evidence, and the file decides the transform the replay must repeat. Without filters, the record
                 # SHA-256 alone, as in 3.3.1 (default evidence is unchanged).
-                per_file=request.get('_record_gate') is not None and request['_record_gate'].active
+                per_file=request.get('_record_gate') is not None and bool(request['_record_gate'].receipt())
                 def replay_key(index,sha):
                     return (int(index or 0) if per_file else 0,str(sha))
                 for read,unit in zip(representatives,units):

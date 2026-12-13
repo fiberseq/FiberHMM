@@ -788,3 +788,105 @@ def test_sampled_replay_remembers_a_recall_exclusion(tmp_path, monkeypatch):
     payload = load_bam_payload([dict(dataset_id='x', paths=[str(path)], chemistry='hia5-pacbio')],
                                dict(chrom='chrT', start=0, end=8000), opts)
     assert 'r1' not in {u['read_name'] for s in payload['strata'] for u in s['units']}
+
+
+# ------------------------------------------------------------------ Codex E2 follow-ups
+def test_any_gate_replays_each_file_on_its_own(tmp_path):
+    """One reverse Hia5 record in a molecular-frame file and an SEQ-frame file: two molecules under any gate
+    (consensus_duplicates alone included); unfiltered loads keep 3.3.1's single replay (one unit)."""
+    import re
+    from fiberhmm.inference.consensus.bam import load_bam_payload
+    src = Path(__file__).parent / 'fixtures' / 'fire_contract' / 'fiberhmm3.2.1_call_ft0.6.2_fire.bam'
+    with pysam.AlignmentFile(str(src)) as b:
+        header = b.header.to_dict()
+        rev = next(r for r in b.fetch(until_eof=True) if r.is_reverse)
+
+    def write(path, hdr):
+        with pysam.AlignmentFile(str(path), 'wb', header=hdr) as out:
+            out.write(pysam.AlignedSegment.fromstring(rev.to_string(), out.header))
+        pysam.index(str(path))
+        return str(path)
+    seq_pg = [{k: (re.sub('coord=molecular', '', v) if k in ('CL', 'DS') else v) for k, v in pg.items()}
+              for pg in header['PG']]
+    mol = write(tmp_path / 'mol.bam', header)
+    seq = write(tmp_path / 'seq.bam', dict(header, PG=seq_pg, CO=[c for c in header.get('CO', [])
+                                                                   if 'molecular' not in c]))
+
+    def units(paths, gate):
+        payload = load_bam_payload([dict(dataset_id='x', paths=paths, chemistry='hia5-pacbio')],
+                                   dict(chrom='chrT', start=0, end=8000), record_gate=gate)
+        return sum(len(s['units']) for s in payload['strata'])
+    assert units([mol, seq], None) == units([seq, mol], None) == 1
+    gate = record_gate({'consensus_duplicates': 'exclude'}, [mol, seq])
+    assert units([mol, seq], gate) == units([seq, mol], gate) == 2
+
+
+def test_emptied_records_are_left_out_by_every_reader(tmp_path):
+    """The gate reads the record as the read track does before deciding: an unusable MA beside an Ma whose only
+    nucleosome the nq gate removes, and legacy calls the footprint floor and the nq gate together remove."""
+    path = _bam(tmp_path / 'm.bam', [
+        ('ma', 0, '1000M', 100, {'MA': 'invalid', 'Ma': '1000;nuc.Q:401-200', 'Aq': [20]}),
+        ('leg', 0, '1000M', 100, {'ns': [100, 400], 'nl': [200, 200], 'nq': [20, 80]})])
+    recs = _records(path)
+    assert not record_gate(NQ100, [path]).keeps(recs['ma'])
+    assert not record_gate(dict(NQ100, min_fp_quality=50), [path]).keeps(recs['leg'])
+    assert record_gate(dict(NQ100, min_fp_quality=10), [path]).keeps(recs['ma']) is False
+    assert record_gate({'min_fp_quality': 10}, [path]).keeps(recs['leg'])
+
+
+def test_normalisation_never_turns_a_called_record_accessible(tmp_path):
+    path = _bam(tmp_path / 'n.bam', [('r', 0, '1000M', 100, {'MA': '1000;nuc.Q:;nuc.QQ:401-200', 'AQ': [190, 200]})])
+    read = _records(path)['r']
+    assert not record_gate({'uncalled': 'exclude'}, [path]).keeps(read)
+
+
+def test_haplotypes_ignore_an_emptied_supplementary(tmp_path):
+    from types import SimpleNamespace
+    from fiberhmm.assoc.scanio import MoleculeIndex, haplotypes_from_bams
+    path = _bam(tmp_path / 'h.bam', [('x', 0, '1000M', 100, {'HP': 1, 'MA': '1000;nuc.Q:101-147', 'AQ': [200]}),
+                                     ('x', 0x800, '1000M', 3000, {'HP': 2, 'MA': '1000;nuc.Q:1-1000', 'AQ': [20]})])
+    mi = MoleculeIndex()
+    mi.add('mol', 'x', 'x')
+    scan = SimpleNamespace(path=tmp_path, manifest=dict(read_policy=resolve_read_policy({'filters': NQ100}),
+                                                        outputs={},
+                                                        datasets=[dict(dataset_id='x', files=[dict(path=path)])]))
+    assert haplotypes_from_bams(scan, mi)[0] == 1
+
+
+def test_a_nucleosome_only_record_needs_no_fire_verdict(tmp_path, monkeypatch):
+    from fiberhmm.scan.read_filters import RecordGate
+    path = _bam(tmp_path / 'f.bam', [('r', 0, '1000M', 100, {'MA': '1000;nuc.Q:101-147', 'AQ': [200]})])
+    gate = record_gate({'quality': [{'layer': 'fire', 'quality_name': 'aq', 'min_value': 230}]}, [path])
+
+    def ambiguous(*a, **k):
+        raise ValueError('ambiguous FIRE verdict')
+    monkeypatch.setattr(RecordGate, '_fire_file', ambiguous)
+    read = _records(path)['r']
+    gate.transform(read)                                  # no MSP to gate: no verdict asked
+    assert read.get_tag('MA') == '1000;nuc.Q:101-147'
+
+
+def test_filtered_scans_name_their_rules_in_the_scan_id():
+    from fiberhmm.scan.runner import scan_id_of
+    manifest = dict(schema=1, reference=dict(contigs_sha256='c'), datasets=[], read_policy={'filters': NQ100},
+                    units={}, modules={})
+    plain = scan_id_of(manifest)
+    assert scan_id_of(dict(manifest, read_rules='3.3.2')) != plain
+
+
+def test_annotation_keeps_wide_quality_arrays(tmp_path):
+    from fiberhmm.io.scan_ma import replace_scan_groups
+    path = _bam(tmp_path / 'w.bam', [('r', 0, '1000M', 100, {'MA': '1000;tf.Q:101-20'})])
+    read = _records(path)['r']
+    read.set_tag('AQ', array.array('H', [300]))
+    replace_scan_groups(read, {'nfr': ('', [(400, 100, [], 'x')])})
+    assert list(read.get_tag('AQ')) == [300]
+
+
+def test_filtered_annotation_leaves_an_unrewritable_ma_alone(tmp_path):
+    from fiberhmm.scan.finalize import _annotate_read
+    path = _bam(tmp_path / 'a.bam', [('r', 0, '1000M', 100, {'MA': 'invalid;nfr.:1-10', 'Ma': '1000;nuc+:101-147'})])
+    read = _records(path)['r']
+    before = read.to_string()
+    assert _annotate_read(read, None, {'nfr': ''}, filtered=True) == 0
+    assert read.to_string() == before

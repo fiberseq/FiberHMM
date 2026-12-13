@@ -845,6 +845,15 @@ def _rewrite_ma(read, tags, gates, fire_file: bool, legacy, protect_msp: bool = 
     replace_read_tags(read, updates)
 
 
+def _has_msp_calls(read) -> bool:
+    try:
+        if read.has_tag('as'):
+            return True
+        return any(read.has_tag(t) and ';msp' in str(read.get_tag(t)) for t in ('MA', 'Ma'))
+    except (KeyError, ValueError):
+        return True
+
+
 def _qual_array(values, read, tag):
     """Quality values as the array the record stored them in (its typecode; bytes when it had none and they fit),
     so a rewrite never fails on values a byte cannot hold."""
@@ -1013,6 +1022,9 @@ class RecordGate:
         ctx = self._context(read.header)
         if self.signal and not keeps_signal(read, self.signal, ctx['provenance']):
             return False
+        # the record as the read track reads it (normalize: an unusable MA gives way to Ma, incompatible repeated
+        # sections are left out), for the call rule and the nq gate
+        read = self._normalized_view(read)
         if self.call_rule and 'legacy' not in ctx:
             from fiberhmm.scan.peaks_reads import legacy_frame
             ctx['legacy'] = legacy_frame(read.header)
@@ -1020,7 +1032,29 @@ class RecordGate:
                                                    min_footprints=self.min_footprints,
                                                    min_fp_quality=self.min_fp_quality, legacy=ctx['legacy']):
             return False
-        return True
+        # a record whose row the nq gate takes away measures nothing for any reader (FiberBrowser draws no row)
+        return not self._emptied(read)
+
+    def _normalized_view(self, read):
+        """``read``, or a normalized copy when ``normalize`` would change it (the caller's record is not changed)."""
+        if not self.active:
+            return read
+        try:
+            ma = read.get_tag('MA') if read.has_tag('MA') else None
+            if ma is None:
+                return read
+            ma = str(ma)
+            names = [p.partition(':')[0] for p in ma.split(';')[1:]]
+            heads = [n[:_strand_index(n)] if _strand_index(n) > 0 else n for n in names]
+            repeated = len(heads) != len(set(heads))
+            if ma_tag_is_spec(ma) and not repeated:
+                return read
+            import pysam
+            copy_ = pysam.AlignedSegment.fromstring(read.to_string(), read.header)
+        except (KeyError, ValueError, TypeError, AttributeError):
+            return read
+        self.normalize(copy_)
+        return copy_
 
     def keeps_evidence(self, read) -> bool:
         """``keeps`` for the consensus loaders (fp and nfr evidence, ``load_bam_payload``, the sampling scan), which
@@ -1029,7 +1063,7 @@ class RecordGate:
         away (``quality_emptied``) is no evidence either."""
         if self.consensus_duplicates == 'exclude' and read.is_duplicate:
             return False
-        return self.keeps(read) and not self.quality_emptied(read)
+        return self.keeps(read)
 
     def _fire_file(self, header, path=None) -> bool:
         if path is None:
@@ -1095,23 +1129,27 @@ class RecordGate:
         terminal gaps hidden) has tiles without the gate and none with it. The read track then draws no row, so the
         record measures nothing: the survey gives it no callable coverage and the consensus loaders no evidence
         unit. A record with a linker left keeps its row; its gated footprints are holes."""
+        if not self.nq_gate() or read.is_unmapped or read.reference_end is None:
+            return False
+        return self._emptied(self._normalized_view(read))
+
+    def _emptied(self, read) -> bool:
         floor = self.nq_gate()
-        if not floor:
+        if not floor or read.is_unmapped or read.reference_end is None:
             return False
         from fiberhmm.scan.peaks_reads import (SHORT_TERMINAL_FOOTPRINT_BP, TERMINAL_GAP_THRESHOLD, _record_tiles,
                                                legacy_frame)
-        if read.is_unmapped or read.reference_end is None:
-            return False
         ctx = self._context(read.header)
         if 'legacy' not in ctx:
             ctx['legacy'] = legacy_frame(read.header)
         opts = dict(legacy=ctx['legacy'], group_frame=ctx['frame'], hide_terminal_gaps=True,
                     terminal_gap_threshold=TERMINAL_GAP_THRESHOLD, short_terminal_footprint_bp=SHORT_TERMINAL_FOOTPRINT_BP,
-                    min_fp_quality=0, molecular_layers=frozenset())
+                    molecular_layers=frozenset())
         lo, hi = int(read.reference_start), int(read.reference_end)
         try:
-            return not _record_tiles(read, lo, hi, nq_gate=floor, **opts) and \
-                bool(_record_tiles(read, lo, hi, nq_gate=0, **opts))
+            # tiles of the record's own calls, and none once the policy's footprint floor and nq gate apply
+            return not _record_tiles(read, lo, hi, nq_gate=floor, min_fp_quality=self.min_fp_quality, **opts) and \
+                bool(_record_tiles(read, lo, hi, nq_gate=0, min_fp_quality=0, **opts))
         except Exception:
             return False
 
@@ -1142,7 +1180,8 @@ class RecordGate:
         header = read.header
         ctx = self._context(header)
         needs_fire = self.needs_fire_verdict()
-        fire_file = self._fire_file(header, path) if needs_fire else False
+        # the FIRE verdict only for a record with MSP calls to gate (a nucleosome-only record needs none)
+        fire_file = self._fire_file(header, path) if needs_fire and _has_msp_calls(read) else False
         if 'legacy' not in ctx:
             ctx['legacy'] = legacy_frame(header)
         arrays = ma_call_arrays(_read_ma_tags(read, ctx['frame']), read_length=read.query_length or 0,

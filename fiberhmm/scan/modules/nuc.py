@@ -423,7 +423,11 @@ class NucModule(ScanModuleBase):
         # differs from its default. Only a module whose run_unit knows no_data takes it (a subclass with its own
         # run_unit, such as FiberBrowser's live nuc module, keeps 3.3.1's error).
         from fiberhmm.scan.reads import filters_active
-        filtered = filters_active(filters)
+        from fiberhmm.scan.signal import input_metadata
+        # signal-BAM inputs filtered on their signal status (their own filters, materialized before the scan) too
+        filtered = filters_active(filters) or any(
+            any((m.get('signal_filters') or {}).values()) for d in inputs.datasets for p in d.paths
+            for m in input_metadata(p))
         no_data_ok = filtered and mode == 'no_data' and type(self).run_unit is NucModule.run_unit
         for ds in inputs.datasets:
             progress.report('nuc', f'calibrating {ds.dataset_id} ({settings["calibration"]}, {scope} windows)')

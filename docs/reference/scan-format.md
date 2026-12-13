@@ -100,6 +100,10 @@ digest, merged intervals), each module's version, resolved settings and
 scan-wide statistics, `scan_statistics`: nuc's Benjamini-Hochberg threshold
 per kind), the outputs (tables with row counts and SHA-256, annotated BAMs)
 and the status (units done, empty and failed; seam components; open ends).
+A scan with any read filter off its default also records `read_rules` (the
+filter rules' revision, `3.3.2`), which enters its `scan_id`; unfiltered
+manifests carry none. A `nuc` calibration record lists under `no_data` the
+datasets the filters left nothing to calibrate on.
 
 Datasets are ordered by their files' content ids (`ordinal`), and engines
 see them in that order. A dataset given without a label (`--bam`, or the
