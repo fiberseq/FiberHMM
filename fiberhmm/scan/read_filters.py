@@ -848,7 +848,9 @@ def _rewrite_ma(read, tags, gates, fire_file: bool, legacy, protect_msp: bool = 
 def _has_msp_calls(read) -> bool:
     """Whether the record carries accessibility calls a FIRE verdict reads (MA/Ma msp or fire intervals, or as/al)."""
     try:
-        if read.has_tag('as') and len(read.get_tag('as')):
+        from fiberhmm.io.legacy_tags import array_tag_pair
+        pair = array_tag_pair(read, 'as', 'al')
+        if pair is not None and len(pair[0]):
             return True
         for tag in ('MA', 'Ma'):
             if not read.has_tag(tag):

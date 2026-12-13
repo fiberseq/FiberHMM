@@ -892,6 +892,29 @@ def _without_digests(value):
     return value
 
 
+def _located(value):
+    """``value`` without what depends on where the checkout is: the nuc calibration record names its input files by
+    absolute path, so its byte digest, and the scan ID that digests it (manifest, scan key, the annotated BAMs'
+    @PG DS), differ between checkouts. The record's content (paths masked) is compared on its own."""
+    import re
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            if k == 'scan_id':
+                out[k] = '<scan id>'
+            elif k == 'calibration' and isinstance(v, dict) and 'digest' in v:
+                out[k] = dict(_located(v), digest='<calibration digest>')
+            else:
+                out[k] = _located(v)
+        return out
+    if isinstance(value, list):
+        return [_located(v) for v in value]
+    if isinstance(value, str):
+        value = re.sub(r'scan_id=[0-9a-f]+', 'scan_id=<scan id>', value)
+        return re.sub(r'"scan_id": ?"[0-9a-f]+"', '"scan_id":"<scan id>"', value)
+    return value
+
+
 @pytest.mark.parametrize('explicit', [False, True], ids=['no_policy', 'explicit_defaults'])
 def test_defaults_equal_331(tmp_path, explicit):
     """FiberHMM never filters by default: with no read policy, or with every filter key given at its default, the
@@ -910,7 +933,7 @@ def test_defaults_equal_331(tmp_path, explicit):
     # differently in the last bits, so floats then compare within 1e-9 (6 significant digits for the consensus).
     exact = numpy.__version__ in golden['_env']['numpy'] and pysam.__version__ in golden['_env']['pysam']
     for name in ('fh321_ft13', 'fh300', 'locus_variant', 'edge', 'edge_ma', 'edge_repeat'):
-        g, w = got[name], golden[name]
+        g, w = _located(got[name]), _located(golden[name])
         if exact:
             assert g == w, name
             continue
@@ -923,8 +946,7 @@ def test_defaults_equal_331(tmp_path, explicit):
         assert _same_value(_without_digests(g['manifest']), _without_digests(w['manifest']), name) is None
         assert g['annotated'] == w['annotated'], name
         if g['calibration'] == w['calibration']:
-            # the same calibration bytes: the same scan ID and manifest, byte for byte
-            assert g['scan_id'] == w['scan_id'], name
+            # the same calibration record: the same module blocks
             assert g['manifest']['modules'] == w['manifest']['modules'], name
     for name in ('consensus', 'consensus_edge'):
         for load, want in golden[name].items():

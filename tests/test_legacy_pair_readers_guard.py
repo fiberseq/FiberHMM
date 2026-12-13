@@ -70,6 +70,8 @@ LEGACY_PAIR_READERS = {
     'inference/read_filters.py': ('MA first: --keep-msps compares legacy as/al with the resolved '
                                   'MA/Ma MSP selection and drops them when they disagree'),
     'inference/tf_recaller.py': 'scores only: re-keys a kept legacy aq onto the as/al it scored',
+    'scan/read_filters.py': ('presence only: does the record carry MSP calls a FIRE verdict reads (MA/Ma msp/fire '
+                             'sections or as/al); not a source of calls'),
     'scan/peaks_reads.py': ('MA first: MA nuc/msp groups before ns/nl and as/al, per family, as '
                             'FiberBrowser >= 3.1.1 builds read rows (golden from FiberBrowser 53498b566)'),
 }
