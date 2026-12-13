@@ -777,9 +777,9 @@ def _record_tiles(read, lo, hi, *, legacy, group_frame, hide_terminal_gaps, term
         # FiberBrowser's ma_call_arrays reads an MA only when it holds a non-empty call group; an MA whose groups
         # are all empty leaves the legacy calls to the read row (the gate counts them so). Read-policy scans only:
         # unfiltered peaks rows are 3.3.1's.
-        from fiberhmm.scan.read_filters import _ma_has_call_group
-        if not _ma_has_call_group(str(ma_tags[0])):
-            ma_arrays = {}
+        from fiberhmm.scan.read_filters import _ma_has_call_group, ma_tag_is_spec
+        if ma_tag_is_spec(str(ma_tags[0])) and not _ma_has_call_group(str(ma_tags[0])):
+            ma_arrays = {}         # (an MA FiberHMM cannot parse keeps 3.3.1's reading: Codex E5)
     from_ma = False
     if 'nuc' in ma_arrays:
         ns_tag, nl_tag, nq_tag = ma_arrays['nuc']
@@ -951,6 +951,9 @@ def compact_rows(bam, chrom, region_start, region_end, *, legacy_frame_value=Non
             # signal and quality filters, as the browser's loader applies them to each record.
             if not record_gate.keeps(read, emptiness=False):     # peaks' own tiling decides the nq gate's rows
                 continue
+            if read.is_supplementary and any(op == 5 for op, _n in read.cigartuples or []) and \
+                    record_gate.quality_emptied(read):
+                continue          # its neutral tile measures nothing once the gate removes its every call
             # The MA the read track reads (an unusable MA gives way to the Ma beside it), as the gate counted it.
             record_gate.normalize(read)
             # Quality gates: FiberBrowser tiles a read from its unfiltered calls and then drops the footprints

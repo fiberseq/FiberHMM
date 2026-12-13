@@ -261,10 +261,10 @@ Under any of these filters, FiberHMM 3.3.2 also:
 - reads the record's `MA` as the read track does: an `MA` FiberHMM cannot
   parse gives way to an `Ma` beside it, and a repeated `nuc` or `msp` section
   with another quality spec (which the read track ignores) is left out, with
-  its `AQ` bytes and `AN` names, unless it holds the record's only calls (the
-  read track then reads the `MA`'s empty groups, and so does the scan). An
-  `MA` whose call groups are all empty leaves `peaks` to the legacy calls, as
-  the read track's rows and Min footprints count do;
+  its `AQ` bytes and `AN` names. A record whose only calls sit in such
+  sections has no usable call and is left out. An `MA` whose call groups are
+  all empty leaves `peaks` to the legacy calls, as the read track's rows and
+  Min footprints count do;
 - writes such a record to the annotated BAM as the modules read it: the
   unparsable `MA` gives way to the `Ma`, whose groups move into the written
   `MA` beside the scan's marks;
@@ -272,8 +272,10 @@ Under any of these filters, FiberHMM 3.3.2 also:
   is unmeasured, never an accessible tile. A record whose every tile the gate
   takes away gives no row, no callable coverage and no consensus evidence
   (the read track draws no row for it), and so does a record whose every
-  footprint call the gate removes. With truncated `nq` (fewer qualities than
-  calls), the gate applies to every call, as the read track's does;
+  nucleosome call the gate removes (a hard-clipped supplementary, or a record
+  whose tiling is empty either way). With truncated `nq` (fewer qualities
+  than calls), the gate applies to every call, as the read track's does, and
+  `min_fp_quality` counts a call without a quality;
 - treats a dataset the filters leave without calibration molecules as no
   data: `nuc` records it under `no_data` in its calibration record and reads
   no molecule of it (its columns in pooled tables are empty), and the other
@@ -316,6 +318,10 @@ the same way where it calls FiberHMM):
   `min_fp_quality` above 0, a record none of whose scored footprints reaches
   the floor is dropped, even when it carries TF calls that the read track
   still shows through its TF layer.
+
+- **Records whose only calls are incompatible repeats.** The read track
+  shows such a record as one neutral row; under filters the scan leaves it
+  out, because no FiberHMM reader can read it as the read track does.
 
 ### Filtered evidence outside a scan
 

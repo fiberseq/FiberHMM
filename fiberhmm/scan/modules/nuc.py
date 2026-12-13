@@ -413,7 +413,7 @@ class NucModule(ScanModuleBase):
             # dataset gets no nuc output (``no_data``) and the other datasets and modules go on. Without filters
             # (gate None) an empty dataset still stops the scan, as in 3.3.1; so does any empty dataset for a caller
             # that asks for 3.3.1's error (inputs.empty_calibration 'error', the default outside fiberhmm-scan).
-            if not no_data_ok:
+            if not no_data_ok(ds):
                 raise ValueError(reason)
             progress.report('nuc', f'{ds.dataset_id}: no nuc output ({reason})')
             out.setdefault('no_data', {})[ds.dataset_id] = reason
@@ -426,8 +426,12 @@ class NucModule(ScanModuleBase):
         # run_unit, such as FiberBrowser's live nuc module, keeps 3.3.1's error).
         from fiberhmm.scan.reads import filters_active
         filtered = filters_active(filters)
-        emptied_by_filters = filtered or bool(getattr(inputs, 'input_filtered', False))
-        no_data_ok = emptied_by_filters and mode == 'no_data' and type(self).run_unit is NucModule.run_unit
+        input_filtered = set(getattr(inputs, 'input_filtered', ()) or ())
+        own_run_unit = mode == 'no_data' and type(self).run_unit is NucModule.run_unit
+
+        def no_data_ok(ds):
+            # the read policy's filters, or this scan's own signal filters on this dataset
+            return own_run_unit and (filtered or ds.dataset_id in input_filtered)
         for ds in inputs.datasets:
             progress.report('nuc', f'calibrating {ds.dataset_id} ({settings["calibration"]}, {scope} windows)')
             with _RecordProbe(ds.paths, read_filter) as probe:
@@ -453,7 +457,7 @@ class NucModule(ScanModuleBase):
                                          cores=max(1, int(inputs.cores)), regions=regions,
                                          read_filter=read_filter, filter_before_dedup=filtered)
                 except NoCalibrationMolecules:
-                    if not no_data_ok:
+                    if not no_data_ok(ds):
                         raise
                     out['regions'].pop(ds.dataset_id, None)
                     no_data(ds, f'nuc: no usable molecules in the calibration sample of {ds.dataset_id}')
@@ -483,7 +487,7 @@ class NucModule(ScanModuleBase):
                                        read_filter=read_filter, filter_before_dedup=filtered,
                                        cut_windows=int(ps.get('reference_cut_windows', CUT_WINDOWS_DEFAULT)),
                                        min_cut_scores=int(ps.get('reference_min_cut', MIN_CUT_DEFAULT)))
-                if ref is None or (no_data_ok and ps.get('ref_median') is None and ref.to_dict()['median'] is None):
+                if ref is None or (no_data_ok(ds) and ps.get('ref_median') is None and ref.to_dict()['median'] is None):
                     out['regions'].pop(ds.dataset_id, None)
                     out['datasets'].pop(ds.dataset_id, None)
                     no_data(ds, f'nuc: no usable molecules for the regularity reference of {ds.dataset_id}')

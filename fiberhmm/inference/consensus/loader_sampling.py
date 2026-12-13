@@ -37,6 +37,8 @@ def scan(paths, region, minimum_mapq, record_gate=None):
     import pysam
     from .bam import _resolve_bam_fetch_region
     rows = []; seen = 0
+    if record_gate is not None and getattr(record_gate, 'span', None) is None and hasattr(record_gate, 'with_span'):
+        record_gate = record_gate.with_span(region['start'], region['end'])   # consensus_nonspanning, called directly
     for path in paths:
         chrom, lo, hi, _ = _resolve_bam_fetch_region(path, region['chrom'], region['start'], region['end'])
         with pysam.AlignmentFile(path, 'rb') as bam:

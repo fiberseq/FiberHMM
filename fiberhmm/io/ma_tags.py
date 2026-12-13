@@ -497,12 +497,21 @@ def replace_read_tags(read, updates) -> None:
             if updates[tag] is None:
                 continue
             value, value_type = updates[tag]
-        out.append((tag, value) if value_type in (None, 'B') else (tag, value, value_type))
+        out.append(tag_entry(tag, value, value_type))
     for tag, update in updates.items():
         if tag not in done and update is not None:
             value, value_type = update
-            out.append((tag, value) if value_type in (None, 'B') else (tag, value, value_type))
+            out.append(tag_entry(tag, value, value_type))
     read.set_tags(out)
+
+
+def tag_entry(tag, value, value_type):
+    """One ``set_tags`` entry from a ``get_tags(with_value_type=True)`` triple. pysam reads an unsigned 32-bit value
+    at or above 2^31 back as a negative ``I`` (and then refuses to write it): such a value is restored first, so a
+    record keeps its tags byte for byte."""
+    if value_type == 'I' and isinstance(value, int) and value < 0:
+        value += 1 << 32
+    return (tag, value) if value_type in (None, 'B') else (tag, value, value_type)
 
 
 def drop_ma_layers(read, drop) -> int:

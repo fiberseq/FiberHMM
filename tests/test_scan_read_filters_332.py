@@ -645,10 +645,12 @@ def test_haplotypes_come_from_the_records_the_consensus_loaders_read(tmp_path):
                                      ('x', 0, '1000M', 5000, {'HP': 3, 'MA': '1000;nuc.:101-147', '_mapq': 5})])
     mi = MoleculeIndex()
     mi.add('mol', 'x', 'x')
+    loader = {'loader': 'fiberhmm.inference.consensus.bam.load_bam_payload'}
     settings = {'resolved': {'input': {'minimum_mapq': 10}}}
     scan = SimpleNamespace(path=tmp_path, manifest=dict(
         read_policy=resolve_read_policy({'filters': {'qcfail': 'exclude'}}), outputs={},
-        modules={'fp': {'settings': settings}}, datasets=[dict(dataset_id='x', files=[dict(path=path)])]))
+        modules={'fp': {'settings': settings, 'load_policy': loader}},
+        datasets=[dict(dataset_id='x', files=[dict(path=path)])]))
     assert haplotypes_from_bams(scan, mi)[0] == 1                 # supplementary and MAPQ 5 < 10 left out
 
 
@@ -870,22 +872,20 @@ def test_emptied_records_are_left_out_by_every_reader(tmp_path):
 
 
 def test_normalisation_never_turns_a_called_record_accessible(tmp_path):
-    """Codex E4: an MA whose only calls sit in an incompatible repeated section is read as it is (FiberBrowser reads
-    its empty nuc group: a called record with no footprint), never with that section dropped, which made the gate
-    count stale ns/nl calls while peaks drew the empty MA group as one tile over the whole read."""
+    """Codex E4/E5: an MA whose only calls sit in an incompatible repeated section has no usable call for the read
+    track. Under filters the record is left out: dropping the section let the gate count stale ns/nl calls (and
+    peaks draw a whole-read tile); keeping it let the nfr/nuc decoders read calls the read track never shows."""
     from fiberhmm.scan.peaks_reads import compact_rows
     tags = {'MA': '1000;nuc.Q:;nuc.QQ:401-200', 'AQ': [190, 200]}
     path = _bam(tmp_path / 'n.bam', [('r', 0, '1000M', 100, tags),
                                      ('s', 0, '1000M', 100, dict(tags, ns=[100, 500], nl=[147, 147]))])
     recs = _records(path)
     for name in 'rs':
-        assert record_gate({'uncalled': 'exclude'}, [path]).keeps(recs[name])      # it has calls (the read track)
-        assert not record_gate({'min_footprints': 1}, [path]).keeps(recs[name])    # none of them a footprint
-    gate = record_gate({'min_footprints': 2}, [path])
+        for filters in ({'uncalled': 'exclude'}, {'min_footprints': 1}, {'min_footprints': 2}):
+            assert not record_gate(filters, [path]).keeps(recs[name]), (name, filters)
     with pysam.AlignmentFile(path) as bam:
-        assert compact_rows(bam, 'chrT', 0, 20_000, row_rule='records', record_gate=gate) == []
-    view = gate._normalized_view(recs['s'])
-    assert view.get_tag('MA') == tags['MA'] and view.has_tag('ns')
+        assert compact_rows(bam, 'chrT', 0, 20_000, row_rule='records',
+                            record_gate=record_gate({'min_footprints': 2}, [path])) == []
 
 
 def test_peaks_reads_legacy_calls_beside_an_ma_without_calls_under_a_gate(tmp_path):
@@ -1156,3 +1156,148 @@ def test_a_spanning_gate_without_a_region_leaves_records_alone(edge):
         reads = list(bam.fetch('chr1', 0, 6000))
     assert all(gate.keeps_evidence(r) for r in reads if not r.is_duplicate)
     assert gate.with_span(0, 10).span == (0, 10) and gate.span is None
+
+
+# ------------------------------------------------------------------ Codex E5 follow-ups
+def test_a_record_whose_only_calls_are_incompatible_repeats_is_left_out(tmp_path):
+    """Codex E5: MA nuc.Q: empty, nuc.QQ: two calls. The read track ignores the repeat (no usable call); the nfr/nuc
+    decoders would read it. Under any filter the record is left out; unfiltered scans read it as 3.3.1 did."""
+    tags = {'MA': '1000;nuc.Q:;nuc.QQ:101-147,501-147', 'AQ': [20, 40, 20, 40]}
+    path = _bam(tmp_path / 'i.bam', [('r', 0, '1000M', 100, tags)])
+    read = _records(path)['r']
+    for filters in (NQ100, {'qcfail': 'exclude'}, {'uncalled': 'exclude'}):
+        assert not record_gate(filters, [path]).keeps(read), filters
+    assert passes(read, resolve_read_policy({})['filters'])
+
+
+def test_peaks_keeps_its_reading_of_an_ma_it_cannot_parse(tmp_path):
+    """Codex E5: an MA FiberHMM cannot parse is not turned into one neutral tile under a gate."""
+    from fiberhmm.scan.peaks_reads import compact_rows
+    path = _bam(tmp_path / 'b.bam', [('r', 0, '1000M', 100, {'MA': '1000;nuc.Q:401-200;bad', 'AQ': [20]})])
+
+    def rows(gate):
+        with pysam.AlignmentFile(path) as bam:
+            return [r['intervals'] for r in compact_rows(bam, 'chrT', 0, 20_000, row_rule='records', record_gate=gate)]
+    assert rows(record_gate(NQ100, [path])) == []
+    assert rows(record_gate({'qcfail': 'exclude'}, [path])) == rows(None)
+
+
+def test_quality_emptied_hard_clipped_supplementary_and_msp_records(tmp_path):
+    """Codex E5 (A-H6): a hard-clipped supplementary whose one call the gate removes (peaks draws such a record as
+    one neutral tile), and a primary whose one call the gate removes beside legacy MSPs: neither measures anything."""
+    from fiberhmm.scan.peaks_reads import compact_rows
+    from fiberhmm.scan.reads import unit_survey
+    from fiberhmm.scan.types import Dataset
+    from fiberhmm.scan.units import plan
+    unit = plan({'chrT': 20_000}, genome=True, unit_bp=20_000, stride_bp=20_000)[0][0]
+    cases = {'supp': (0x800, '100H1000M', {'MA': '1000;nuc.Q:401-200', 'AQ': [20]}),
+             'msp': (0, '1000M', {'MA': '1000;nuc.Q:101-147', 'AQ': [20], 'as': [0, 247], 'al': [100, 753]})}
+    for name, (flag, cigar, tags) in cases.items():
+        path = _bam(tmp_path / f'{name}.bam', [(name, flag, cigar, 100, tags)])
+        gate = record_gate(NQ100, [path])
+        assert gate.quality_emptied(_records(path)[name]), name
+        with pysam.AlignmentFile(path) as bam:
+            assert compact_rows(bam, 'chrT', 0, 20_000, row_rule='records', record_gate=gate) == [], name
+        ds = [Dataset('x', 0, 'hia5-pacbio', (path,), ())]
+        cov = unit_survey(ds, unit, dict(resolve_read_policy({'filters': NQ100}), callable_min_molecules=1))
+        assert cov['callable']['x'] == [], name
+
+
+def test_haplotypes_follow_spanning_and_every_loader_floor(tmp_path, monkeypatch):
+    """Codex E5 (A-H9): under consensus_nonspanning only records covering a unit give a haplotype; the loaders' MAPQ
+    floor is the lowest of fp's and nfr's (nfr without an input block loads at 0)."""
+    from types import SimpleNamespace
+    from fiberhmm.assoc import scanio
+    path = _bam(tmp_path / 'h.bam', [('x', 0, '1000M', 0, {'HP': 1, 'MA': '1000;nuc.:101-147'}),
+                                     ('x', 0, '500M', 200, {'HP': 2, 'MA': '500;nuc.:101-147', '_mapq': 20})])
+    mi = scanio.MoleculeIndex()
+    mi.add('mol', 'x', 'x')
+    monkeypatch.setattr(scanio, '_unit_spans', lambda scan: {'chrT': [(100, 900)]})
+    loader = {'loader': 'fiberhmm.inference.consensus.bam.load_bam_payload'}
+
+    def hap(filters, modules):
+        scan = SimpleNamespace(path=tmp_path, manifest=dict(
+            read_policy=resolve_read_policy({'filters': filters}), outputs={}, modules=modules,
+            datasets=[dict(dataset_id='x', files=[dict(path=path)])]))
+        return scanio.haplotypes_from_bams(scan, mi)[0]
+    fp30 = {'fp': {'settings': {'resolved': {'input': {'minimum_mapq': 30}}}, 'load_policy': loader}}
+    nfr0 = {'nfr': {'settings': {'loader': {}}, 'load_policy': loader}}
+    assert hap({'qcfail': 'exclude'}, fp30) == 1                    # MAPQ 20 < 30
+    assert hap({'qcfail': 'exclude'}, dict(fp30, **nfr0)) == 0       # nfr loads it at 0: both records count
+    assert hap({'consensus_nonspanning': 'exclude'}, dict(fp30, **nfr0)) == 1   # [200, 700) covers no unit
+
+
+def test_filtered_rewrites_keep_a_wide_unsigned_tag(tmp_path):
+    """Codex E5: pysam reads XX:I:2147483648 back as a negative I and refuses to write it; a filtered rewrite of
+    the record (normalize, annotation) keeps it byte for byte."""
+    from fiberhmm.scan.finalize import _annotate_read
+    path = _bam(tmp_path / 'w.bam', [('r', 0, '1000M', 100, {'MA': 'invalid', 'Ma': '1000;nuc+:101-147',
+                                                             'XX': 2147483648})])
+    read = _records(path)['r']
+    assert 'XX:i:2147483648' in read.to_string()
+    gate = record_gate({'qcfail': 'exclude'}, [path])
+    gate.normalize(read)
+    assert not read.has_tag('MA') and 'XX:i:2147483648' in read.to_string()
+    read = _records(path)['r']
+    assert _annotate_read(read, [('nfr', '', 100, 200, None, [], '')], {'nfr': ''}, filtered=True) == 1
+    assert 'XX:i:2147483648' in read.to_string()
+
+
+def test_filtered_record_reader_accepts_any_file_name():
+    from fiberhmm.scan.reads import _bam_path
+    import os
+
+    class Odd:
+        filename = b'/data/odd\xff.bam'
+    assert _bam_path(Odd()) == os.fsdecode(b'/data/odd\xff.bam')
+
+
+def test_spanning_applies_to_direct_loads_and_states(edge):
+    """Codex E5 (B-H8): the sampling scan and state_at bind the region they read; state_at takes a whole read
+    policy (caps alone included)."""
+    from fiberhmm.inference.consensus.loader_sampling import scan
+    from fiberhmm.scan.states import state_at
+    gate = record_gate({'consensus_nonspanning': 'exclude'}, [edge['first']])
+    region = dict(chrom='chr1', start=520, end=4520)
+    _seen, every = scan([edge['first']], region, 0)
+    _seen, only = scan([edge['first']], region, 0, gate)
+    assert only and len(only) < len(every) and all(a <= 520 and b >= 4520 for _n, a, b in only)
+    with pysam.AlignmentFile(edge['first']) as bam:
+        short = next(r for r in bam.fetch('chr1', 0, 6000) if not r.is_secondary and not r.is_duplicate
+                     and not (r.reference_start <= 520 and r.reference_end >= 4520))
+    policy = {'filters': {'consensus_nonspanning': 'exclude'}}
+    assert state_at(short, 'nfr.region', 'chr1', 520, 4520, read_policy=policy) == '.'
+    state_at(short, 'nfr.region', 'chr1', 1000, 1100, read_policy={'caps': {'sample_seed': 1}})
+
+
+def test_a_truncated_quality_array_counts_unscored_calls_per_call(tmp_path):
+    """Codex E5: ns [100, 500], nq [20] under min_fp_quality 100: one call reaches the floor's count (the unscored
+    one, as FiberBrowser's per-call rule), not both."""
+    path = _bam(tmp_path / 't.bam', [('r', 0, '1000M', 100, {'ns': [100, 500], 'nl': [147, 147], 'nq': [20]})])
+    read = _records(path)['r']
+    assert not record_gate({'min_fp_quality': 100, 'min_footprints': 2}, [path]).keeps(read)
+    assert record_gate({'min_fp_quality': 100, 'min_footprints': 1}, [path]).keeps(read)
+
+
+def test_one_datasets_signal_filters_never_excuse_another_empty_dataset(tmp_path, edge):
+    from fiberhmm.scan import plan, run_units
+    from fiberhmm.scan.signal import PREFIX
+    sig = tmp_path / 'signal.bam'
+    with pysam.AlignmentFile(edge['first']) as src:
+        hdr = src.header.to_dict()
+        hdr.setdefault('CO', []).append(PREFIX + json.dumps({'tag_schema': 5}))
+        with pysam.AlignmentFile(str(sig), 'wb', header=hdr) as dest:
+            for read in src.fetch(until_eof=True):
+                read.set_tag('bg', 0)
+                dest.write(read)
+    pysam.index(str(sig))
+    empty = tmp_path / 'empty.bam'
+    with pysam.AlignmentFile(edge['first']) as src:
+        with pysam.AlignmentFile(str(empty), 'wb', header=src.header) as dest:
+            pass
+    pysam.index(str(empty))
+    units = plan({'chr1': 6000}, genome=True, unit_bp=2000, stride_bp=2000)
+    specs = [dict(dataset_id='s', paths=[str(sig)], input_type='signal-bam', signal_filters={'hideBackground': True}),
+             dict(dataset_id='e', paths=[str(empty)])]
+    with pytest.raises(Exception, match='no records passing the read policy for e'):
+        run_units(specs, units, modules=['nuc'], out=tmp_path / 'scan', annotate=False, cores=1)

@@ -185,7 +185,8 @@ def iter_records(bam, chrom: str, start: int, end: int, filters: Mapping
 def _bam_path(bam):
     name = getattr(bam, 'filename', None)
     if isinstance(name, bytes):
-        name = name.decode()
+        import os
+        name = os.fsdecode(name)          # any valid file name (a POSIX name need not be UTF-8)
     return str(name) if name else None
 
 

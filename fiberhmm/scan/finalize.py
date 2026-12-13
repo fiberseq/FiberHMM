@@ -500,12 +500,13 @@ def _annotate_read(read, entries, owned, filtered=False):
             # normalize): the annotated record carries what they read, so its marks land and every reader of the
             # annotated BAM can parse it. The unusable MA/AQ/AN give way to the Ma, whose groups move into the
             # written MA. A record that still cannot be annotated keeps its tags. (Unfiltered scans are 3.3.1's.)
-            from fiberhmm.io.ma_tags import replace_read_tags
-            saved = [(t, v) if c in (None, 'B') else (t, v, c) for t, v, c in read.get_tags(with_value_type=True)]
-            replace_read_tags(read, {t: None for t in ('MA', 'AQ', 'AN') if read.has_tag(t)})
+            import struct
+            from fiberhmm.io.ma_tags import replace_read_tags, tag_entry
+            saved = [tag_entry(t, v, c) for t, v, c in read.get_tags(with_value_type=True)]
             try:
+                replace_read_tags(read, {t: None for t in ('MA', 'AQ', 'AN') if read.has_tag(t)})
                 return _annotate_read_inner(read, entries, owned)
-            except (LegacyScopeError, ValueError, TypeError, OverflowError):
+            except (LegacyScopeError, ValueError, TypeError, OverflowError, struct.error):
                 read.set_tags(saved)
                 return -1
     try:

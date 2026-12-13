@@ -1320,6 +1320,9 @@ def load_region_evidence(
     """
     from fiberhmm.io.annotation_frame import warn_if_frames_unverifiable
     warn_if_frames_unverifiable(str(bam_path) if bam_path is not None else None)
+    if record_gate is not None and getattr(record_gate, "span", None) is None and hasattr(record_gate, "with_span"):
+        # consensus_nonspanning on a direct regional load: records must cover the region asked for
+        record_gate = record_gate.with_span(start, end)
     if ma_annotation_frame not in ('auto', 'seq', 'molecular'):
         raise ValueError('Unknown MA annotation frame')
     if not tf_layer or "," in tf_layer or ":" in tf_layer:

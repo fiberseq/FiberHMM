@@ -28,6 +28,7 @@ import hashlib
 import json
 import math
 import re
+import struct
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 # ------------------------------------------------------------------ policy keys
@@ -353,9 +354,12 @@ def record_footprint_count(read, group_frame, min_fp_quality: int = 0, legacy=No
     q = int(min_fp_quality)
 
     def kept(starts, lengths, quals):
-        if quals is None or len(quals) != len(starts):
+        # As the loader (map_tagged_footprints): a call is dropped when its own quality byte is below the floor; a
+        # call without one (a truncated quality array) stays (FiberBrowser, audit 63 B-H4).
+        if quals is None:
             return list(starts), list(lengths)
-        pairs = [(a, b) for a, b, c in zip(starts, lengths, quals) if int(c) >= q]
+        quals = list(quals)
+        pairs = [(a, b) for i, (a, b) in enumerate(zip(starts, lengths)) if i >= len(quals) or int(quals[i]) >= q]
         return [a for a, _ in pairs], [b for _, b in pairs]
     try:
         arrays = ma_call_arrays(_read_ma_tags(read, group_frame), read_length=read.query_length or 0,
@@ -923,11 +927,6 @@ def _drop_incompatible_sections(read, tags) -> None:
         cursor += n_bytes
         slot += n_slots
     out_aq.extend(aq[cursor:])
-    if _ma_has_call_group(ma) and not _ma_has_call_group(';'.join(new_pieces)):
-        # Every non-empty call section is an incompatible repeat: without it the MA would stop being the record's
-        # calls and every reader would fall back to its legacy tags. FiberBrowser reads the MA's (empty) groups, so
-        # the record stays as it is (Codex E4).
-        return
     updates = {ma_tag: (';'.join(new_pieces), 'Z')}
     if read.has_tag(aq_tag):
         updates[aq_tag] = (_qual_array(out_aq, read, aq_tag), None) if out_aq else None
@@ -936,6 +935,21 @@ def _drop_incompatible_sections(read, tags) -> None:
         updates[an_tag] = (','.join(out_an), 'Z') if any(n not in ('', '.') for n in out_an) else None
     from fiberhmm.io.ma_tags import replace_read_tags
     replace_read_tags(read, updates)
+
+
+def _loses_call_groups(read, view) -> bool:
+    """Whether normalizing ``read`` (into ``view``) left an MA/Ma that held a non-empty call group without one."""
+    for tag in ('MA', 'Ma'):
+        try:
+            if not read.has_tag(tag) or not _ma_has_call_group(str(read.get_tag(tag))):
+                continue
+            if not view.has_tag(tag) or not _ma_has_call_group(str(view.get_tag(tag))):
+                if tag == 'MA' and view.has_tag('Ma') and not view.has_tag('MA'):
+                    continue          # an unusable MA gave way to the Ma
+                return True
+        except (KeyError, ValueError, TypeError):
+            continue
+    return False
 
 
 def _byte_list(value) -> list:
@@ -1053,7 +1067,13 @@ class RecordGate:
             return False
         # the record as the read track reads it (normalize: an unusable MA gives way to Ma, incompatible repeated
         # sections are left out), for the call rule and the nq gate
-        read = self._normalized_view(read)
+        view = self._normalized_view(read)
+        if view is not read and _loses_call_groups(read, view):
+            # Its only calls sit in repeated sections with another quality spec, which the read track ignores: it
+            # has no usable call, and no reader can read it as the read track does (dropping the sections leaves
+            # stale legacy tags readable; keeping them gives the decoders calls the read track never shows).
+            return False
+        read = view
         if self.call_rule and 'legacy' not in ctx:
             from fiberhmm.scan.peaks_reads import legacy_frame
             ctx['legacy'] = legacy_frame(read.header)
@@ -1188,6 +1208,10 @@ class RecordGate:
                     molecular_layers=frozenset(), ma_call_rule=True)
         lo, hi = int(read.reference_start), int(read.reference_end)
         try:
+            if read.is_supplementary and any(op == 5 for op, _n in read.cigartuples or []):
+                # peaks draws a hard-clipped supplementary as one neutral tile whatever its calls: it measures
+                # nothing once the gate removes its every call (Codex E5)
+                return self._gates_every_call(read, ctx)
             # tiles of the record's own calls, and none once the policy's footprint floor and nq gate apply
             if _record_tiles(read, lo, hi, nq_gate=floor, min_fp_quality=self.min_fp_quality, **opts):
                 return False
@@ -1200,13 +1224,23 @@ class RecordGate:
             return False
 
     def _gates_every_call(self, read, ctx) -> bool:
-        before = footprint_call_count(read, ctx['frame'], ctx['legacy'])
-        if before <= 0:
+        """Whether the record has nucleosome calls (its MA nuc group, else ns/nl: the family its footprints come
+        from) and the policy's floor and nq gate remove every one. A record whose footprints are the stretches
+        between its MSPs keeps them (the gates leave its MSPs alone)."""
+        def calls(r):
+            arrays = ma_call_arrays(_read_ma_tags(r, ctx['frame']), read_length=r.query_length or 0,
+                                    is_reverse=bool(r.is_reverse))
+            if arrays:
+                return len(arrays['nuc'][0]) if 'nuc' in arrays else None
+            starts, _l = _array_pair(r, 'ns', 'nl')
+            return None if starts is None else len(starts)
+        before = calls(read)
+        if not before:
             return False
         import pysam
         gated = pysam.AlignedSegment.fromstring(read.to_string(), read.header)
         self.transform(gated)
-        return footprint_call_count(gated, ctx['frame'], ctx['legacy']) == 0
+        return not calls(gated)
 
     def normalize(self, read) -> None:
         """Make a gated record's MA what FiberBrowser's read track reads, in place (after the record's identity is
@@ -1222,7 +1256,7 @@ class RecordGate:
             for tags in (('MA', 'AQ', 'AN'), ('Ma', 'Aq', 'An')):
                 if read.has_tag(tags[0]):
                     _drop_incompatible_sections(read, tags)
-        except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        except (KeyError, ValueError, TypeError, AttributeError, OverflowError, struct.error):
             return                              # a record it cannot rewrite is read as it is
 
     def transform(self, read, path=None, skip_nuc_nq: bool = False) -> None:

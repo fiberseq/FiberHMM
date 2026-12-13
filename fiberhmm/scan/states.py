@@ -241,14 +241,22 @@ def state_at(read, type_id: str, chrom: str, start: int, end: Optional[int] = No
     filters mapping itself), read as the scan's consensus loaders read it: a record their read-track filters leave out
     is ``'.'`` (not measured),
     and the policy's quality gates apply to a copy of the record first (the caller's record is not changed).
-    ``path``: the record's BAM, for FIRE-scored quality gates. Default None: the record as it is (3.3.1)."""
+    ``path``: the record's BAM, for FIRE-scored quality gates. Default None: the record as it is (3.3.1).
+    ``consensus_nonspanning`` 'exclude' reads ``[start, end)`` as the loaded region: a record not covering it is
+    ``'.'``."""
     if read_policy is not None:
         from .reads import record_gate, resolve_read_policy
-        filters = read_policy.get('filters', read_policy) if isinstance(read_policy, Mapping) else None
+        if not isinstance(read_policy, Mapping):
+            raise ValueError('state_at: read_policy must be a read policy or its filters mapping')
+        policy_keys = {'filters', 'caps', 'callable_min_molecules', 'browser_compact_reads'}
+        # a read policy (any of its top-level keys, filters or not) or its filters mapping
+        filters = read_policy.get('filters') or {} if set(read_policy) <= policy_keys else read_policy
         if not isinstance(filters, Mapping):
             raise ValueError('state_at: read_policy must be a read policy or its filters mapping')
         filters = resolve_read_policy({'filters': dict(filters)})['filters']
         gate = record_gate(filters, [path] if path else ())
+        if gate is not None:
+            gate = gate.with_span(start, end if end is not None else start + 1)   # consensus_nonspanning
         # The scan's consensus loaders admit records by their own rules (MAPQ from the loader settings, duplicates
         # unless consensus_duplicates) and then by the read-track filters (keeps_evidence): so does this.
         if gate is not None and not gate.keeps_evidence(read):
