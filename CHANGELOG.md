@@ -1,5 +1,47 @@
 # Changelog
 
+## 3.3.2
+
+### Changed
+
+- **Filtered scans follow FiberBrowser's read track more closely.** With any
+  of the 3.3.1-or-later read-policy filters off its default, scans read each
+  file's declared legacy frame, read `MA`/`Ma` as the read track does, treat
+  calls removed by the `nq` gate as unmeasured holes, give no data (instead of
+  stopping) for a dataset the filters empty, apply filters before
+  deduplicating in nuc calibration, and take haplotypes in `fiberhmm-assoc`
+  only from records the consensus loaders could read. These scans get new
+  scan IDs, and `--continue` refuses filtered scans made by earlier versions.
+  See [Scanning](https://fiberseq.github.io/FiberHMM/workflows/scanning/#read-filters).
+- **Default scans are unchanged.** With no read policy, or with only the
+  admission keys FiberHMM had before 3.3.1 (`min_mapq`, `duplicates`,
+  `secondary`, `supplementary`, `chimeras`), scan IDs and outputs are those
+  of 3.3.1.
+
+### Added
+
+- Opt-in read-policy keys: `qcfail` (drop plain QC-fail records),
+  `consensus_duplicates` and `consensus_nonspanning` (leave duplicates, or
+  records that do not cover the whole region, out of the consensus loaders
+  only).
+- Python API: `haplotypes_from_bams(..., admission='read_policy')` and
+  `molecule_table(..., haplotype_admission='read_policy')`;
+  `ScanInputs(..., empty_calibration='no_data')`.
+
+### Fixed
+
+- Annotating a record whose `AQ` holds values above 255, or whose tags hold
+  unsigned values of 2^31 and above, no longer stops the scan.
+- Record probes and filtered readers accept any file name.
+
+### Known limits
+
+- A record whose `MA` holds only MSP or TF calls beside legacy `ns`/`nl`
+  nucleosomes: the filters and `peaks` count the legacy nucleosomes, `nfr`
+  and `nuc` do not (as in 3.3.1).
+- Under `consensus_nonspanning`, `state_at_hit` tests spanning against the
+  hit, not the scan unit.
+
 ## 3.3.1
 
 ### Added

@@ -342,7 +342,20 @@ stratum's `model_manifest.read_filters`. `fiberhmm-consensus` and
 loaded under filters (`--evidence`, `--resume`); reload it from the BAMs.
 `fiberhmm.scan.states.state_at(..., read_policy=manifest['read_policy'])`
 reads a record as that scan's consensus loaders did: a record their filters
-leave out is `.`.
+leave out is `.`. Under `consensus_nonspanning: exclude`, `state_at` and
+`state_at_hit` test spanning against the queried interval (for
+`state_at_hit`, the hit), not against the scan unit the loaders read: a
+record that covers the hit but not its whole unit gives a state there,
+although the scan's loaders left it out of that unit.
+
+### Known limits
+
+- **`MA` with only MSP or TF calls beside legacy nucleosomes.** For a record
+  whose `MA` holds MSP or TF calls but no `nuc` group, next to legacy
+  `ns`/`nl` nucleosomes, the read track, the record filters and `peaks`
+  count the legacy nucleosomes, while `nfr` and `nuc` read the `MA` and find
+  none. FiberHMM 3.3.1 reads such records the same way. Records written by
+  one tool chain (FiberHMM or fibertools alone) do not mix sources like this.
 
 ## Signal-BAM inputs
 
