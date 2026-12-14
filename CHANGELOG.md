@@ -43,6 +43,9 @@
   and `nuc` do not (as in 3.3.1).
 - Under `consensus_nonspanning`, `state_at_hit` tests spanning against the
   hit, not the scan unit.
+- Reverse records in legacy-only files whose header does not declare the
+  frame: FiberBrowser infers the frame from m6A, FiberHMM does not, so the
+  filters can place their calls differently.
 
 ## 3.3.1
 

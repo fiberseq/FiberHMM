@@ -958,7 +958,10 @@ def compact_rows(bam, chrom, region_start, region_end, *, legacy_frame_value=Non
                 terminal_gap_threshold=terminal_gap_threshold, short_terminal_footprint_bp=short_terminal_footprint_bp,
                 min_fp_quality=min_fp_quality, molecular_layers=molecular_layers,
                 nq_gate=record_gate.nq_gate() if record_gate is not None else 0,
-                ma_call_rule=record_gate is not None and record_gate.active)
+                ma_call_rule=record_gate is not None and record_gate.active,
+                # the read policy's Max gap decides which rows the terminal-gap rule takes, whatever gaps are drawn
+                # (FiberBrowser's effective_terminal_gap_rule); None: the drawing's own rule, as in 3.3.1
+                terminal_gap_rule=record_gate.max_terminal_gap if record_gate is not None else None)
     rows = []
     include_qcfail = record_gate is None or record_gate.qcfail != 'exclude'
     for read in _anchors(bam, chrom, region_start, region_end, include_duplicates, row_rule, hidden, include_chimeras,

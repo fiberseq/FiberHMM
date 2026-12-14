@@ -366,6 +366,13 @@ although the scan's loaders left it out of that unit.
   count the legacy nucleosomes, while `nfr` and `nuc` read the `MA` and find
   none. FiberHMM 3.3.1 reads such records the same way. Records written by
   one tool chain (FiberHMM or fibertools alone) do not mix sources like this.
+- **Legacy-only files without a frame declaration.** FiberHMM takes the
+  frame of legacy `ns`/`nl` calls from the header (`coord=molecular`, the
+  `@PG` chain). FiberBrowser, for a file whose header does not say, also
+  infers it from the reads' m6A. On reverse records of such a file (for
+  example fibertools 0.6 output realigned by another aligner) the filters,
+  `max_terminal_gap` included, can place the calls differently from the read
+  track.
 
 ## Signal-BAM inputs
 

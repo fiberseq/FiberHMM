@@ -1130,8 +1130,8 @@ class RecordGate:
         duplicates are judged like any other (the browser's loader reads them all). ``read``: as the read track reads
         it (normalized)."""
         gap = self.max_terminal_gap
-        if gap is None or read.is_unmapped or read.reference_end is None:
-            return False
+        if gap is None or read.is_unmapped or read.is_secondary or read.reference_end is None:
+            return False          # the browser's loader reads no unmapped or secondary record (never judged)
         from fiberhmm.scan.peaks_reads import TERMINAL_GAP_THRESHOLD, _record_tiles, legacy_frame
         ctx = self._context(read.header)
         if 'legacy' not in ctx:
@@ -1267,7 +1267,7 @@ class RecordGate:
             ctx['legacy'] = legacy_frame(read.header)
         opts = dict(legacy=ctx['legacy'], group_frame=ctx['frame'], hide_terminal_gaps=True,
                     terminal_gap_threshold=TERMINAL_GAP_THRESHOLD, short_terminal_footprint_bp=SHORT_TERMINAL_FOOTPRINT_BP,
-                    molecular_layers=frozenset(), ma_call_rule=True)
+                    molecular_layers=frozenset(), ma_call_rule=True, terminal_gap_rule=self.max_terminal_gap)
         lo, hi = int(read.reference_start), int(read.reference_end)
         try:
             if read.is_supplementary and any(op == 5 for op, _n in read.cigartuples or []):

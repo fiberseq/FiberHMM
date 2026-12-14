@@ -106,7 +106,15 @@ def filters_active(filters: Mapping) -> bool:
     count: alone they read records as 3.3.1 did, with 3.3.1's scan IDs."""
     filters = filters or {}
     from .read_filters import CONSENSUS_ONLY, FILTER_DEFAULTS
-    return any(filters.get(k, v) != v for k, v in FILTER_DEFAULTS.items() if k not in CONSENSUS_ONLY)
+    return any(_off_default(filters, k, v) for k, v in FILTER_DEFAULTS.items() if k not in CONSENSUS_ONLY)
+
+
+def _off_default(filters: Mapping, key: str, default) -> bool:
+    """Whether ``filters[key]`` differs from its default (``max_terminal_gap`` 0 is off, as its default None)."""
+    value = filters.get(key, default)
+    if key == 'max_terminal_gap' and value == 0 and not isinstance(value, bool):
+        value = None
+    return value != default
 
 
 def passes(read, filters: Mapping) -> bool:

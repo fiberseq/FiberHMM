@@ -1550,6 +1550,7 @@ def _gap_records(tmp_path):
             ('far_hardclip', 0x800, '200H800M', 100, {'MA': b_ma, 'AQ': [200]}),
             ('far_qcfail', 0x200, '1000M', 100, {'MA': b_ma, 'AQ': [200]}),
             ('far_dup', 0x400, '1000M', 100, {'MA': b_ma, 'AQ': [200]}),
+            ('far_secondary', 0x100, '1000M', 100, {'MA': b_ma, 'AQ': [200]}),
             ('low_first', 0, '1000M', 100, {'MA': '1000;nuc.Q:101-147,601-147', 'AQ': [20, 200]}),
             ('legacy_rev', 16, '1000M', 100, {'ns': [10], 'nl': [147]}),
             ('legacy_low_first', 0, '1000M', 100, {'ns': [100, 600], 'nl': [147, 147], 'nq': [20, 200]}),
@@ -1569,6 +1570,7 @@ def test_max_terminal_gap_is_opt_in_and_validated():
     from fiberhmm.scan.runner import read_rules
     assert resolve_read_policy({'filters': {'max_terminal_gap': None}}) == resolve_read_policy({})
     assert resolve_read_policy({'filters': {'max_terminal_gap': 0}}) == resolve_read_policy({})  # 0: off (Max gap 0)
+    assert not filters_active({'max_terminal_gap': 0}) and read_rules({'filters': {'max_terminal_gap': 0}}) is None
     policy = resolve_read_policy({'filters': {'max_terminal_gap': 500}})
     assert policy['filters']['max_terminal_gap'] == 500
     assert filters_active(policy['filters']) and read_rules(policy) == '3.3.2'
@@ -1584,6 +1586,7 @@ def test_max_terminal_gap_verdicts(tmp_path):
     assert {n for n, v in at500.items() if v} == {'far', 'far_qcfail', 'far_dup', 'legacy_rev'}   # QC-fail judged
     # the TF call reaches the start; a supplementary at Min footprint quality 0 is an explicit-evidence row
     assert not at500['far_tf'] and not at500['far_supp'] and not at500['far_hardclip'] and not at500['uncalled']
+    assert not at500['far_secondary']          # the browser's loader reads no secondary record (Codex E9)
     assert not _gap_verdicts(path, 5000)['far'] and _gap_verdicts(path, 50)['near']
     # Min footprint quality decides the first footprint (legacy nq); MA calls of any quality still mark the extent
     floor100 = _gap_verdicts(path, 500, floor=100)
@@ -1592,9 +1595,11 @@ def test_max_terminal_gap_verdicts(tmp_path):
     assert floor100['far_supp'] and _gap_verdicts(path, 50, floor=100)['far_hardclip'] and not floor100['far_hardclip']
     recs = _records(path)
     filters = resolve_read_policy({'filters': {'max_terminal_gap': 500}})['filters']
-    # (far_dup leaves by the duplicates key, as without Max gap)
-    assert {n for n, r in recs.items() if not passes(r, filters)} == {'far', 'far_qcfail', 'far_dup', 'legacy_rev'}
-    assert all(passes(r, resolve_read_policy({})['filters']) for n, r in recs.items() if not r.is_duplicate)
+    # (far_dup and far_secondary leave by the duplicates and secondary keys, as without Max gap)
+    assert {n for n, r in recs.items() if not passes(r, filters)} == {'far', 'far_qcfail', 'far_dup', 'far_secondary',
+                                                                       'legacy_rev'}
+    assert all(passes(r, resolve_read_policy({})['filters']) for n, r in recs.items()
+               if not (r.is_duplicate or r.is_secondary))
 
 
 def test_max_terminal_gap_reaches_the_consensus_loaders_and_scans(tmp_path, edge):
@@ -1646,3 +1651,15 @@ def test_max_terminal_gap_matches_the_browser(tmp_path):
                     assert mine == (gap_record_key(r) in gone), (path, threshold, floor, r.query_name)
                     checked += 1
     assert checked > 100
+
+
+def test_peaks_rows_follow_max_gap_not_the_drawn_threshold(tmp_path):
+    """Codex E9: a record whose 585 bp leading gap passes Max gap 700 keeps its peaks row (FiberBrowser rejects by the
+    request's Max gap alone); without the key, peaks' own 500 bp rule is 3.3.1's."""
+    from fiberhmm.scan.peaks_reads import compact_rows
+    path = _bam(tmp_path / 'p.bam', [('gap585', 0, '1000M', 100, {'MA': '1000;nuc.Q:586-147', 'AQ': [200]})])
+    with pysam.AlignmentFile(path) as bam:
+        plain = compact_rows(bam, 'chrT', 0, 2000)
+        loose = compact_rows(bam, 'chrT', 0, 2000, record_gate=record_gate({'max_terminal_gap': 700}, [path]))
+        tight = compact_rows(bam, 'chrT', 0, 2000, record_gate=record_gate({'max_terminal_gap': 300}, [path]))
+    assert plain == [] and [r['id'] for r in loose] == ['gap585'] and tight == []

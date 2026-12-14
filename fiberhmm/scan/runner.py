@@ -312,7 +312,8 @@ def read_rules(policy: Mapping[str, Any]):
     chimeras) read records as 3.3.1 did, so alone they keep 3.3.1's scan IDs."""
     from .read_filters import FILTER_DEFAULTS
     filters = (policy or {}).get('filters') or {}
-    return READ_RULES if any(filters.get(k, v) != v for k, v in FILTER_DEFAULTS.items()) else None
+    from .reads import _off_default
+    return READ_RULES if any(_off_default(filters, k, v) for k, v in FILTER_DEFAULTS.items()) else None
 
 
 def base_key(contigs_sha: str, resolved, policy: Mapping[str, Any]) -> str:
