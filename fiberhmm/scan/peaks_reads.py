@@ -218,12 +218,19 @@ def terminal_gap_rejects(sorted_footprints, ref_start, ref_end, terminal_gap_thr
 
 def build_intervals_from_footprints(footprints, ref_start, ref_end, region_start, region_end, *,
                                     hide_terminal_gaps=True, terminal_gap_threshold=TERMINAL_GAP_THRESHOLD,
-                                    call_extent=None, nq_gate=0, nq_scored=None):
-    """(intervals, terminal_filtered): ``[start, end, size]`` relative to region_start."""
+                                    call_extent=None, nq_gate=0, nq_scored=None, terminal_gap_rule=None):
+    """(intervals, terminal_filtered): ``[start, end, size]`` relative to region_start. ``terminal_gap_rule``: the
+    terminal-gap membership threshold (bp) on its own, whatever geometry ``hide_terminal_gaps`` draws (FiberBrowser's
+    Max gap as a read filter); None: the geometry's (hidden gaps at ``terminal_gap_threshold``)."""
     if not footprints:
         return [], False
     fps = sorted(footprints, key=lambda item: item[0])
-    if hide_terminal_gaps and terminal_gap_rejects(fps, ref_start, ref_end, terminal_gap_threshold, call_extent):
+    if terminal_gap_rule is None:
+        rejected = hide_terminal_gaps and terminal_gap_rejects(fps, ref_start, ref_end, terminal_gap_threshold,
+                                                               call_extent)
+    else:
+        rejected = terminal_gap_rejects(fps, ref_start, ref_end, terminal_gap_rule, call_extent)
+    if rejected:
         return [], True
     out = []
     # A layer quality gate on nq (FiberBrowser apply_quality_filters on the read's footprints): footprints below it
@@ -752,16 +759,23 @@ def lift_hidden_predicate(header):
 
 
 def _record_tiles(read, lo, hi, *, legacy, group_frame, hide_terminal_gaps, terminal_gap_threshold,
-                  short_terminal_footprint_bp, min_fp_quality, molecular_layers, nq_gate=0, ma_call_rule=False):
+                  short_terminal_footprint_bp, min_fp_quality, molecular_layers, nq_gate=0, ma_call_rule=False,
+                  terminal_gap_rule=None, gap_rejected=None, record_scoped=False):
     """A record's tiles inside [lo, hi) as absolute ``[start, end, size]`` (deletion cuts applied), or None
-    when FiberBrowser shows no row for it there."""
+    when FiberBrowser shows no row for it there. ``terminal_gap_rule``: FiberBrowser's Max gap as a read filter (bp),
+    apart from the geometry ``hide_terminal_gaps`` draws; None: the geometry's own rule. ``gap_rejected``: a list
+    given True when the terminal-gap rule takes the record's row (compact_read_loader's terminal_gap_rejected_out).
+    ``record_scoped``: FiberBrowser's record-scoped load (every record on its own, supplementaries included): a
+    hard-clipped supplementary is decoded from its own calls (the caller scopes it first), not drawn neutral."""
+    # the terminal-gap rule: FiberBrowser's effective_terminal_gap_rule (None keeps 3.3.1's coupling to the geometry)
+    gap_geometry = hide_terminal_gaps if terminal_gap_rule is None else (hide_terminal_gaps or terminal_gap_rule > 0)
     ref_start, ref_end = read.reference_start, read.reference_end
 
     def neutral():
         a, b = max(ref_start, lo), min(ref_end, hi)
         return _cut_abs([[int(a), int(b), 0]], read) if b > a else None
 
-    if read.is_supplementary and any(op == 5 for op, _n in read.cigartuples or []):
+    if not record_scoped and read.is_supplementary and any(op == 5 for op, _n in read.cigartuples or []):
         return None if min_fp_quality > 0 else neutral()
     ns_tag = nl_tag = nq_tag = None
     read_length = read.query_length or 0
@@ -843,24 +857,31 @@ def _record_tiles(read, lo, hi, *, legacy, group_frame, hide_terminal_gaps, term
     if not footprints and not has_explicit and not stubs_only:
         return None
     call_extent = None
-    if hide_terminal_gaps and (footprints or stubs_only) and ma_tags is not None:
+    if gap_geometry and (footprints or stubs_only) and ma_tags is not None:
         if ma_spans is None:
             ma_spans = ma_footprint_query_spans(ma_tags, read_length=read_length, is_reverse=read.is_reverse,
                                                 molecular_layers=molecular_layers)
         call_extent = ma_footprint_call_extent(ma_spans, mapper, ref_start, ref_end)
-    if terminal_drop and hide_terminal_gaps:
+    if terminal_drop and gap_geometry:
         call_extent = _extent_union(call_extent, dropped_extent)
     if stubs_only:
-        terminal_filtered = hide_terminal_gaps and terminal_gap_rejects(
-            sorted(all_footprints, key=lambda item: item[0]), ref_start, ref_end, terminal_gap_threshold, call_extent)
+        if terminal_gap_rule is None:
+            terminal_filtered = hide_terminal_gaps and terminal_gap_rejects(
+                sorted(all_footprints, key=lambda item: item[0]), ref_start, ref_end, terminal_gap_threshold,
+                call_extent)
+        else:
+            terminal_filtered = terminal_gap_rejects(sorted(all_footprints, key=lambda item: item[0]), ref_start,
+                                                     ref_end, terminal_gap_rule, call_extent)
         intervals = []
     else:
         intervals, terminal_filtered = build_intervals_from_footprints(
             footprints, ref_start, ref_end, lo, hi, hide_terminal_gaps=hide_terminal_gaps,
             terminal_gap_threshold=terminal_gap_threshold, call_extent=call_extent, nq_gate=nq_gate,
-            nq_scored=nq_scored if nq_gate > 0 else None)
+            nq_scored=nq_scored if nq_gate > 0 else None, terminal_gap_rule=terminal_gap_rule)
         intervals = [[a + lo, b + lo, size] for a, b, size in intervals]
     if terminal_filtered and not has_explicit:
+        if gap_rejected is not None:
+            gap_rejected.append(True)
         return None
     if not intervals:
         if nq_gate > 0 and nq_scored and any(fp[3] is None or fp[3] < nq_gate for fp in all_footprints):

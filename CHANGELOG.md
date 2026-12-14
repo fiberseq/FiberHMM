@@ -23,7 +23,9 @@
 - Opt-in read-policy keys: `qcfail` (drop plain QC-fail records),
   `consensus_duplicates` and `consensus_nonspanning` (leave duplicates, or
   records that do not cover the whole region, out of the consensus loaders
-  only).
+  only), and `max_terminal_gap` (FiberBrowser's Max gap: leave out records
+  whose first or last call lies further than this many bp from the alignment
+  end; off by default).
 - Python API: `haplotypes_from_bams(..., admission='read_policy')` and
   `molecule_table(..., haplotype_admission='read_policy')`;
   `ScanInputs(..., empty_calibration='no_data')`.

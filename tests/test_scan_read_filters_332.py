@@ -1537,3 +1537,112 @@ def test_pre_331_keys_equal_331(tmp_path):
         assert _same_value(g['tables'], w['tables'], name) is None
         assert _same_value(g['calibration'], w['calibration'], name) is None
         assert _same_value(_without_digests(g['manifest']), _without_digests(w['manifest']), name) is None
+
+
+# ------------------------------------------------------------------ max_terminal_gap (FiberBrowser's Max gap)
+def _gap_records(tmp_path):
+    """Records whose terminal-gap verdict the browser decides in different ways (1000 bp alignments at 100)."""
+    b_ma = '1000;nuc.Q:601-147'
+    recs = [('near', 0, '1000M', 100, {'MA': '1000;nuc.Q:101-147,801-147', 'AQ': [200, 200]}),
+            ('far', 0, '1000M', 100, {'MA': b_ma, 'AQ': [200]}),
+            ('far_tf', 0, '1000M', 100, {'MA': '1000;nuc.Q:601-147;tf+QQQ:51-20', 'AQ': [200, 200, 255, 255]}),
+            ('far_supp', 0x800, '1000M', 100, {'MA': b_ma, 'AQ': [200]}),
+            ('far_hardclip', 0x800, '200H800M', 100, {'MA': b_ma, 'AQ': [200]}),
+            ('far_qcfail', 0x200, '1000M', 100, {'MA': b_ma, 'AQ': [200]}),
+            ('far_dup', 0x400, '1000M', 100, {'MA': b_ma, 'AQ': [200]}),
+            ('low_first', 0, '1000M', 100, {'MA': '1000;nuc.Q:101-147,601-147', 'AQ': [20, 200]}),
+            ('legacy_rev', 16, '1000M', 100, {'ns': [10], 'nl': [147]}),
+            ('legacy_low_first', 0, '1000M', 100, {'ns': [100, 600], 'nl': [147, 147], 'nq': [20, 200]}),
+            ('legacy_fwd', 0, '1000M', 100, {'ns': [10, 700], 'nl': [147, 147]}),
+            ('msp_only', 0, '1000M', 100, {'MA': '1000;msp.:301-200'}),
+            ('uncalled', 0, '1000M', 100, {})]
+    return _bam(tmp_path / 'gap.bam', recs)
+
+
+def _gap_verdicts(path, threshold, floor=0):
+    gate = record_gate({'max_terminal_gap': threshold, 'min_fp_quality': floor}, [path])
+    return {n: gate.terminal_gap_rejects(gate._normalized_view(r)) for n, r in _records(path).items()}
+
+
+def test_max_terminal_gap_is_opt_in_and_validated():
+    from fiberhmm.scan.reads import filters_active
+    from fiberhmm.scan.runner import read_rules
+    assert resolve_read_policy({'filters': {'max_terminal_gap': None}}) == resolve_read_policy({})
+    assert resolve_read_policy({'filters': {'max_terminal_gap': 0}}) == resolve_read_policy({})  # 0: off (Max gap 0)
+    policy = resolve_read_policy({'filters': {'max_terminal_gap': 500}})
+    assert policy['filters']['max_terminal_gap'] == 500
+    assert filters_active(policy['filters']) and read_rules(policy) == '3.3.2'
+    assert record_gate(policy['filters']).max_terminal_gap == 500
+    for bad in (-1, True, '500', 1.5):
+        with pytest.raises(ValueError):
+            resolve_read_policy({'filters': {'max_terminal_gap': bad}})
+
+
+def test_max_terminal_gap_verdicts(tmp_path):
+    path = _gap_records(tmp_path)
+    at500 = _gap_verdicts(path, 500)
+    assert {n for n, v in at500.items() if v} == {'far', 'far_qcfail', 'far_dup', 'legacy_rev'}   # QC-fail judged
+    # the TF call reaches the start; a supplementary at Min footprint quality 0 is an explicit-evidence row
+    assert not at500['far_tf'] and not at500['far_supp'] and not at500['far_hardclip'] and not at500['uncalled']
+    assert not _gap_verdicts(path, 5000)['far'] and _gap_verdicts(path, 50)['near']
+    # Min footprint quality decides the first footprint (legacy nq); MA calls of any quality still mark the extent
+    floor100 = _gap_verdicts(path, 500, floor=100)
+    assert not at500['legacy_low_first'] and floor100['legacy_low_first'] and not floor100['low_first']
+    # under a footprint floor a supplementary is judged; a hard-clipped one by its own calls (molecule-scoped MA)
+    assert floor100['far_supp'] and _gap_verdicts(path, 50, floor=100)['far_hardclip'] and not floor100['far_hardclip']
+    recs = _records(path)
+    filters = resolve_read_policy({'filters': {'max_terminal_gap': 500}})['filters']
+    # (far_dup leaves by the duplicates key, as without Max gap)
+    assert {n for n, r in recs.items() if not passes(r, filters)} == {'far', 'far_qcfail', 'far_dup', 'legacy_rev'}
+    assert all(passes(r, resolve_read_policy({})['filters']) for n, r in recs.items() if not r.is_duplicate)
+
+
+def test_max_terminal_gap_reaches_the_consensus_loaders_and_scans(tmp_path, edge):
+    from fiberhmm.inference.consensus.bam import load_bam_payload
+    from fiberhmm.scan import plan, run_units
+
+    def units(payload):
+        return sum(len(s.get('evidence_units', {}).get('units', s.get('units', [])) or []) for s in payload['strata'])
+    ds = [dict(dataset_id='x', paths=[edge['first']])]
+    every = units(load_bam_payload(ds, REGION))
+    tight = units(load_bam_payload(ds, REGION, record_gate=record_gate({'max_terminal_gap': 20}, [edge['first']])))
+    assert every > 0 and tight < every
+    plan_ = plan({'chr1': 6000}, genome=True, unit_bp=2000, stride_bp=2000)
+    out = {}
+    for name, filters in (('plain', {}), ('gap', {'max_terminal_gap': 20})):
+        d = tmp_path / name
+        run_units([{'dataset_id': 'x', 'paths': [edge['first']]}], plan_, modules=['peaks', 'nuc'], out=d,
+                  annotate=False, read_policy={'filters': filters}, cores=2)
+        out[name] = json.loads((d / 'manifest.json').read_text())
+    assert 'read_rules' not in out['plain'] and out['gap']['read_rules'] == '3.3.2'
+    assert out['gap']['read_policy']['filters']['max_terminal_gap'] == 20
+    assert 'max_terminal_gap' not in out['plain']['read_policy']['filters']
+    assert out['gap']['scan_id'] != out['plain']['scan_id']
+
+
+def test_max_terminal_gap_matches_the_browser(tmp_path):
+    """FiberBrowser's record-path decision (signal_bam_input.terminal_gap_rejected: its read loader's own) on the
+    same records: synthetic edge cases, FiberBrowser's Max gap fixture, and the real-tool fixtures."""
+    from test_scan_read_filters import _browser
+    _browser()
+    from services.compact_read_loader import gap_record_key
+    from services.signal_bam_input import terminal_gap_rejected
+    from golden331 import REAL
+    fixtures = [(_gap_records(tmp_path), 'chrT', 0, 2000),
+                (str(Path(__file__).parent / 'fixtures' / 'fibertools_frame' / 'ft0.6.2_addnuc_fire.bam'), 'chrT', 0, 8000),
+                (str(REAL['fh321_ft13']), 'chrT', 0, 8000), (str(REAL['fh300']), 'chrT', 0, 8000)]
+    checked = 0
+    for path, chrom, start, end in fixtures:
+        with pysam.AlignmentFile(path) as bam:
+            if chrom not in bam.references:
+                chrom = bam.references[0]
+            records = list(bam.fetch(chrom, start, end))
+        for threshold in (50, 200, 500, 5000):
+            for floor in (0, 100):
+                gone = terminal_gap_rejected(path, chrom, start, end, threshold, min_fp_quality=floor)
+                gate = record_gate({'max_terminal_gap': threshold, 'min_fp_quality': floor}, [path])
+                for r in records:
+                    mine = gate.terminal_gap_rejects(gate._normalized_view(r))
+                    assert mine == (gap_record_key(r) in gone), (path, threshold, floor, r.query_name)
+                    checked += 1
+    assert checked > 100

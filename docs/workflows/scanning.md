@@ -247,6 +247,16 @@ the records the browser shows (FiberBrowser sends them with every scan):
   consensus load reads (a scan unit, or the region given to
   `load_bam_payload`), as FiberBrowser's Spanning reads only does for Find
   classes. It acts in the consensus loaders only.
+- `max_terminal_gap` (an integer >= 0 in bp, or `null`; default `null`, off;
+  FiberHMM 3.3.2): FiberBrowser's Max gap ("Hide terminal gaps") as a read
+  filter. A record whose first or last call lies further than this from its
+  alignment end is left out of every module, calibration and the consensus
+  loaders. The calls are those the read track uses: footprints at
+  `min_fp_quality`, plus `MA` calls of any kind (a TF call near the end counts).
+  QC-fail records and duplicates are judged like any other record. A
+  supplementary is kept at `min_fp_quality` 0 (FiberBrowser shows it as
+  evidence); under a footprint floor it is judged by its own calls. `0` means
+  off, as FiberBrowser's Max gap 0 does.
 
 QC-fail and supplementary records are exempt from the first three. Every
 module (`fp`, `nfr`, `peaks`, `nuc`) and calibration reads through them. At

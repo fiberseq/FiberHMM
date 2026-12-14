@@ -21,7 +21,9 @@ DEFAULT_READ_POLICY = {
                 # FiberHMM 3.3.2, opt-in: plain QC-fail records out, and duplicates out of the consensus loaders too
                 'qcfail': 'include', 'consensus_duplicates': 'include',
                 # FiberHMM 3.3.2, opt-in: Spanning reads only in the consensus loaders (records covering the region)
-                'consensus_nonspanning': 'include'},
+                'consensus_nonspanning': 'include',
+                # FiberHMM 3.3.2, opt-in: FiberBrowser's Max gap ("Hide terminal gaps") as a read filter (bp; None: off)
+                'max_terminal_gap': None},
     'caps': {'max_discovery_molecules': 0, 'max_quantification_molecules': 0, 'sample_seed': 1},
     'callable_min_molecules': 5,
 }
@@ -126,7 +128,7 @@ def passes(read, filters: Mapping) -> bool:
 
 
 _NEW_KEYS = ('min_footprints', 'uncalled', 'min_fp_quality', 'signal', 'quality', 'qcfail', 'consensus_duplicates',
-             'consensus_nonspanning')
+             'consensus_nonspanning', 'max_terminal_gap')
 _BY_ID: Dict[int, tuple] = {}
 
 

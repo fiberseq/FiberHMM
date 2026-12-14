@@ -33,7 +33,8 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 # ------------------------------------------------------------------ policy keys
 FILTER_DEFAULTS = {'min_footprints': 0, 'uncalled': 'include', 'min_fp_quality': 0, 'signal': {}, 'quality': [],
-                   'qcfail': 'include', 'consensus_duplicates': 'include', 'consensus_nonspanning': 'include'}
+                   'qcfail': 'include', 'consensus_duplicates': 'include', 'consensus_nonspanning': 'include',
+                   'max_terminal_gap': None}
 #: Keys that act in the consensus loaders only (``keeps_evidence``): alone they leave every other reader as it is.
 CONSENSUS_ONLY = ('consensus_duplicates', 'consensus_nonspanning')
 SIGNAL_KEYS = ('hideBackground', 'excludeUnscored', 'requireDetectable', 'requireStructure')
@@ -59,6 +60,12 @@ def normalize_filters(filters: Mapping) -> dict:
     if uncalled not in ('include', 'exclude'):
         raise ValueError("read_policy.filters.uncalled must be one of ('include', 'exclude')")
     out['uncalled'] = uncalled
+    gap = filters.get('max_terminal_gap')
+    if gap is not None:
+        if isinstance(gap, bool) or not isinstance(gap, (int, float)) or int(gap) != gap or int(gap) < 0:
+            raise ValueError('read_policy.filters.max_terminal_gap must be null or an integer >= 0')
+        gap = int(gap) or None          # 0: off, as FiberBrowser's Max gap 0 (Hide terminal gaps off)
+    out['max_terminal_gap'] = gap
     for key in ('qcfail', 'consensus_duplicates', 'consensus_nonspanning'):
         value = filters.get(key, 'include')
         if value not in ('include', 'exclude'):
@@ -1030,6 +1037,9 @@ class RecordGate:
         self.qcfail = f['qcfail']
         self.consensus_duplicates = f['consensus_duplicates']
         self.consensus_nonspanning = f['consensus_nonspanning']
+        #: FiberBrowser's Max gap as a read filter (bp; None: off): a record whose first or last call lies further
+        #: than this from its alignment end is left out (``terminal_gap_rejects``).
+        self.max_terminal_gap = f['max_terminal_gap']
         #: The region a consensus load reads (``with_span``): with ``consensus_nonspanning`` 'exclude', a record
         #: must cover all of it to be evidence. None: no region (the key then leaves records alone).
         self.span: Optional[Tuple[int, int]] = None
@@ -1047,7 +1057,7 @@ class RecordGate:
         values = dict(min_footprints=self.min_footprints, uncalled=self.uncalled, min_fp_quality=self.min_fp_quality,
                       signal=self.signal, quality=self.quality, qcfail=self.qcfail,
                       consensus_duplicates=self.consensus_duplicates,
-                      consensus_nonspanning=self.consensus_nonspanning)
+                      consensus_nonspanning=self.consensus_nonspanning, max_terminal_gap=self.max_terminal_gap)
         return copy.deepcopy({k: v for k, v in values.items() if v != FILTER_DEFAULTS[k]})
 
     @property
@@ -1060,7 +1070,8 @@ class RecordGate:
     @property
     def filters_records(self) -> bool:
         return self.call_rule or bool(self.signal) or self.qcfail == 'exclude' or \
-            self.consensus_duplicates == 'exclude' or self.consensus_nonspanning == 'exclude'
+            self.consensus_duplicates == 'exclude' or self.consensus_nonspanning == 'exclude' or \
+            self.max_terminal_gap is not None
 
     @property
     def transforms(self) -> bool:
@@ -1104,8 +1115,43 @@ class RecordGate:
                                                    min_footprints=self.min_footprints,
                                                    min_fp_quality=self.min_fp_quality, legacy=ctx['legacy']):
             return False
+        if self.max_terminal_gap is not None and self.terminal_gap_rejects(read):
+            return False
         # a record whose row the nq gate takes away measures nothing for any reader (FiberBrowser draws no row)
         return not (emptiness and self._emptied(read))
+
+    def terminal_gap_rejects(self, read) -> bool:
+        """Whether FiberBrowser's Max gap rule (``max_terminal_gap``) leaves the record out: its read loader's
+        decision (signal_bam_input.terminal_gap_rejected, compact_read_loader's terminal_gap_rejected_out), ported:
+        the first or last call (footprints at Min footprint quality, MA calls and read-end calls included) lies
+        further than Max gap from the alignment end, and the record is no explicit-evidence row (a supplementary at
+        Min footprint quality 0 keeps its row; a hard-clipped one is judged by its own calls, scoped as the browser's
+        record-scoped load scopes it). QC-fail records and
+        duplicates are judged like any other (the browser's loader reads them all). ``read``: as the read track reads
+        it (normalized)."""
+        gap = self.max_terminal_gap
+        if gap is None or read.is_unmapped or read.reference_end is None:
+            return False
+        from fiberhmm.scan.peaks_reads import TERMINAL_GAP_THRESHOLD, _record_tiles, legacy_frame
+        ctx = self._context(read.header)
+        if 'legacy' not in ctx:
+            ctx['legacy'] = legacy_frame(read.header)
+        rejected: list = []
+        try:
+            if read.is_supplementary:
+                read = _scope_hard_clipped(read)
+                if read is None:
+                    return False          # a record the browser's load cannot scope: hidden there, not judged
+            # FiberBrowser's _GAP_LOAD (a record-scoped load): no hidden-gap geometry, no read-end stub drop, Min
+            # footprint quality
+            _record_tiles(read, int(read.reference_start), int(read.reference_end), legacy=ctx['legacy'],
+                          group_frame=ctx['frame'], hide_terminal_gaps=False,
+                          terminal_gap_threshold=TERMINAL_GAP_THRESHOLD, short_terminal_footprint_bp=0,
+                          min_fp_quality=self.min_fp_quality, molecular_layers=frozenset(), ma_call_rule=True,
+                          terminal_gap_rule=int(gap), gap_rejected=rejected, record_scoped=True)
+        except Exception:
+            return False
+        return bool(rejected)
 
     def _normalized_view(self, read):
         """``read``, or a normalized copy when ``normalize`` would change it (the caller's record is not changed)."""
@@ -1348,6 +1394,35 @@ class RecordGate:
             return False
         self.transform(read, path)
         return True
+
+
+def _scope_hard_clipped(read):
+    """FiberBrowser's ``scope_hard_clipped_supplementary`` for the calls (a record-scoped load): a soft-clipped record
+    as it is; a hard-clipped one whose tags describe its stored SEQ (or that has none) as it is, one whose tags
+    describe the molecule on a copy whose hard clips become soft clips of ``N``; None when the scope is undecidable."""
+    from fiberhmm.io.graph_lift import annotation_scope
+    cigar = read.cigartuples or ()
+    left = int(cigar[0][1]) if cigar and cigar[0][0] == 5 else 0
+    right = int(cigar[-1][1]) if len(cigar) > 1 and cigar[-1][0] == 5 else 0
+    if not (left or right):
+        return read
+    seq = read.query_sequence or ''
+    partial = len(seq) or int(read.query_length or 0)
+    scope = annotation_scope(read, partial, left + partial + right)
+    if scope is None or (scope == 'whole' and not seq):
+        return None
+    if scope != 'whole':
+        return read
+    import pysam
+    copy_ = pysam.AlignedSegment.fromstring(read.to_string(), read.header)
+    new = list(copy_.cigartuples)
+    if left:
+        new[0] = (4, left)
+    if right:
+        new[-1] = (4, right)
+    copy_.cigartuples = new
+    copy_.query_sequence = 'N' * left + seq + 'N' * right
+    return copy_
 
 
 def make_gate(filters: Mapping, paths: Sequence[str] = ()) -> Optional[RecordGate]:
