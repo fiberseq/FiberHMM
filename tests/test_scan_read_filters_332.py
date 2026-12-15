@@ -1556,7 +1556,11 @@ def _gap_records(tmp_path):
             ('legacy_low_first', 0, '1000M', 100, {'ns': [100, 600], 'nl': [147, 147], 'nq': [20, 200]}),
             ('legacy_fwd', 0, '1000M', 100, {'ns': [10, 700], 'nl': [147, 147]}),
             ('msp_only', 0, '1000M', 100, {'MA': '1000;msp.:301-200'}),
-            ('uncalled', 0, '1000M', 100, {})]
+            ('uncalled', 0, '1000M', 100, {}),
+            # every footprint under a Min footprint quality of 100 (FiberBrowser f9bd7f4e7 / 99d9eb884)
+            ('all_low', 0, '1000M', 100, {'MA': '1000;nuc.Q:101-147,801-147', 'AQ': [20, 30]}),
+            ('all_low_supp', 0x800, '1000M', 100, {'MA': '1000;nuc.Q:101-147,801-147', 'AQ': [20, 30]}),
+            ('legacy_all_low', 0, '1000M', 100, {'ns': [100, 800], 'nl': [147, 147], 'nq': [20, 30]})]
     return _bam(tmp_path / 'gap.bam', recs)
 
 
@@ -1593,6 +1597,10 @@ def test_max_terminal_gap_verdicts(tmp_path):
     assert not at500['legacy_low_first'] and floor100['legacy_low_first'] and not floor100['low_first']
     # under a footprint floor a supplementary is judged; a hard-clipped one by its own calls (molecule-scoped MA)
     assert floor100['far_supp'] and _gap_verdicts(path, 50, floor=100)['far_hardclip'] and not floor100['far_hardclip']
+    # a floor that fails every footprint: Max gap rejects the record, a supplementary too (no layer exemption)
+    low = ('all_low', 'all_low_supp', 'legacy_all_low')
+    assert all(floor100[n] for n in low) and not any(at500[n] for n in low)
+    assert not any(_gap_verdicts(path, 0, floor=100)[n] for n in low)          # Max gap off: no verdict
     recs = _records(path)
     filters = resolve_read_policy({'filters': {'max_terminal_gap': 500}})['filters']
     # (far_dup and far_secondary leave by the duplicates and secondary keys, as without Max gap)

@@ -854,6 +854,13 @@ def _record_tiles(read, lo, hi, *, legacy, group_frame, hide_terminal_gaps, term
     # Without requested layers, only a supplementary row counts as explicit evidence.
     has_explicit = bool(read.is_supplementary) and min_fp_quality <= 0
     stubs_only = bool(terminal_drop) and not footprints and bool(all_footprints)
+    if terminal_gap_rule and min_fp_quality > 0 and not all_footprints and len(ns) > 0 and nq \
+            and max(nq) < min_fp_quality:
+        # Min footprint quality failed every footprint: Max gap rejects the record (FiberBrowser f9bd7f4e7 and
+        # 99d9eb884, Codex r11 M3 / r12 H3; footprints lost to clipping are no verdict). The row is None either way.
+        if gap_rejected is not None:
+            gap_rejected.append(True)
+        return None
     if not footprints and not has_explicit and not stubs_only:
         return None
     call_extent = None

@@ -255,8 +255,9 @@ the records the browser shows (FiberBrowser sends them with every scan):
   `min_fp_quality`, plus `MA` calls of any kind (a TF call near the end counts).
   QC-fail records and duplicates are judged like any other record. A
   supplementary is kept at `min_fp_quality` 0 (FiberBrowser shows it as
-  evidence); under a footprint floor it is judged by its own calls. `0` means
-  off, as FiberBrowser's Max gap 0 does.
+  evidence); under a footprint floor it is judged by its own calls. A record
+  whose every footprint fails `min_fp_quality` is left out too, a supplementary
+  included. `0` means off, as FiberBrowser's Max gap 0 does.
 
 QC-fail and supplementary records are exempt from the first three. Every
 module (`fp`, `nfr`, `peaks`, `nuc`) and calibration reads through them. At
