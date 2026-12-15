@@ -105,6 +105,43 @@ filter rules' revision, `3.3.2`), which enters its `scan_id`; unfiltered
 manifests carry none. A `nuc` calibration record lists under `no_data` the
 datasets the filters left nothing to calibrate on.
 
+`units.max_terminal_gap_seen` (FiberHMM 3.3.2) records, per unit, the
+largest terminal gap among the records the unit's results depend on. Those
+are the records the read policy keeps, plus duplicates (the consensus loaders
+read them), over the unit and its two planned neighbours, whose results the
+seams and the peaks stitch use. A record's terminal gap is the distance from
+its first call to its alignment start, or from its last call to its alignment
+end, whichever is larger, as the `max_terminal_gap` filter measures it. It is
+measured at the policy's effective Min footprint quality,
+`units.max_terminal_gap_seen_min_fp_quality`. A module whose calibration reads
+records over its own regions (nuc, data-wide by default) gets the same measure
+over those records in `units.max_terminal_gap_seen_calibration`:
+
+```json
+"units": {"max_terminal_gap_seen": {"chr1:0-50000": 812, "chr1:50000-100000": null},
+          "max_terminal_gap_seen_min_fp_quality": 0,
+          "max_terminal_gap_seen_calibration": {"nuc": 1530}, ...}
+```
+
+At that `min_fp_quality`, a `max_terminal_gap` of at least a unit's value
+leaves out none of those records and reads them as this scan did. For a module
+with a calibration value, the same holds when the `max_terminal_gap` is also at
+least that value. An empty unit is `0`. A value is `null` (not reusable) when
+any of these holds:
+
+- a record would be left out at every `max_terminal_gap`, because the quality
+  floor fails every footprint;
+- a read filter would read a record differently from this unfiltered scan:
+  `normalize` would change it, or its `MA` holds no call group beside legacy
+  calls;
+- two files of one dataset hold the same record (a filtered scan replays each
+  file's copy on its own);
+- the unit was not measured: its survey was supplied by the caller or written
+  by an older FiberHMM.
+
+None of these keys enters the `scan_id`. Manifests from earlier versions lack
+them.
+
 Datasets are ordered by their files' content ids (`ordinal`), and engines
 see them in that order. A dataset given without a label (`--bam`, or the
 Python API without `dataset_id`) is labelled `dataset_<ordinal + 1>`, so

@@ -12,6 +12,8 @@ gives the browser's per-position scores. Names follow the browser's.
 """
 from __future__ import annotations
 
+import math
+
 import bisect
 import re
 from operator import add, itemgetter
@@ -205,15 +207,21 @@ def walk_read_intervals(blocks, read_start, read_end, region_start, region_end, 
     return out
 
 
-def terminal_gap_rejects(sorted_footprints, ref_start, ref_end, terminal_gap_threshold, call_extent=None):
-    if terminal_gap_threshold <= 0 or not sorted_footprints:
-        return False
+def terminal_gap_of(sorted_footprints, ref_start, ref_end, call_extent=None):
+    """The record's terminal gap (bp): the larger of its first call's distance from the alignment start and its last
+    call's from the alignment end (``terminal_gap_rejects`` rejects exactly when it exceeds the threshold)."""
     first_call = sorted_footprints[0][0]
     last_call = sorted_footprints[-1][1]
     if call_extent is not None:
         first_call = min(first_call, call_extent[0])
         last_call = max(last_call, call_extent[1])
-    return first_call - ref_start > terminal_gap_threshold or ref_end - last_call > terminal_gap_threshold
+    return max(first_call - ref_start, ref_end - last_call)
+
+
+def terminal_gap_rejects(sorted_footprints, ref_start, ref_end, terminal_gap_threshold, call_extent=None):
+    if terminal_gap_threshold <= 0 or not sorted_footprints:
+        return False
+    return terminal_gap_of(sorted_footprints, ref_start, ref_end, call_extent) > terminal_gap_threshold
 
 
 def build_intervals_from_footprints(footprints, ref_start, ref_end, region_start, region_end, *,
@@ -760,13 +768,16 @@ def lift_hidden_predicate(header):
 
 def _record_tiles(read, lo, hi, *, legacy, group_frame, hide_terminal_gaps, terminal_gap_threshold,
                   short_terminal_footprint_bp, min_fp_quality, molecular_layers, nq_gate=0, ma_call_rule=False,
-                  terminal_gap_rule=None, gap_rejected=None, record_scoped=False):
+                  terminal_gap_rule=None, gap_rejected=None, record_scoped=False, gap_measured=None):
     """A record's tiles inside [lo, hi) as absolute ``[start, end, size]`` (deletion cuts applied), or None
     when FiberBrowser shows no row for it there. ``terminal_gap_rule``: FiberBrowser's Max gap as a read filter (bp),
     apart from the geometry ``hide_terminal_gaps`` draws; None: the geometry's own rule. ``gap_rejected``: a list
     given True when the terminal-gap rule takes the record's row (compact_read_loader's terminal_gap_rejected_out).
     ``record_scoped``: FiberBrowser's record-scoped load (every record on its own, supplementaries included): a
-    hard-clipped supplementary is decoded from its own calls (the caller scopes it first), not drawn neutral."""
+    hard-clipped supplementary is decoded from its own calls (the caller scopes it first), not drawn neutral.
+    ``gap_measured`` (with ``terminal_gap_rule``): a list given what decides the rule's verdict at any threshold, the
+    record's terminal gap (``terminal_gap_of``) or ``math.inf`` (rejected at every threshold); nothing when the rule
+    never rejects the record."""
     # the terminal-gap rule: FiberBrowser's effective_terminal_gap_rule (None keeps 3.3.1's coupling to the geometry)
     gap_geometry = hide_terminal_gaps if terminal_gap_rule is None else (hide_terminal_gaps or terminal_gap_rule > 0)
     ref_start, ref_end = read.reference_start, read.reference_end
@@ -860,6 +871,8 @@ def _record_tiles(read, lo, hi, *, legacy, group_frame, hide_terminal_gaps, term
         # 99d9eb884, Codex r11 M3 / r12 H3; footprints lost to clipping are no verdict). The row is None either way.
         if gap_rejected is not None:
             gap_rejected.append(True)
+        if gap_measured is not None:
+            gap_measured.append(math.inf)
         return None
     if not footprints and not has_explicit and not stubs_only:
         return None
@@ -871,6 +884,11 @@ def _record_tiles(read, lo, hi, *, legacy, group_frame, hide_terminal_gaps, term
         call_extent = ma_footprint_call_extent(ma_spans, mapper, ref_start, ref_end)
     if terminal_drop and gap_geometry:
         call_extent = _extent_union(call_extent, dropped_extent)
+    if gap_measured is not None and terminal_gap_rule is not None and not has_explicit:
+        judged = all_footprints if stubs_only else footprints
+        if judged:
+            gap_measured.append(terminal_gap_of(sorted(judged, key=lambda item: item[0]), ref_start, ref_end,
+                                                call_extent))
     if stubs_only:
         if terminal_gap_rule is None:
             terminal_filtered = hide_terminal_gaps and terminal_gap_rejects(

@@ -970,6 +970,22 @@ def needs_normalizing(read) -> bool:
     return not (plain('MA', True) and plain('Ma', False))
 
 
+def gate_reads_differently(read) -> bool:
+    """Whether an active gate (any read filter on) could read ``read`` otherwise than a scan with every filter at its
+    default: ``normalize_annotations`` would change it (an MA FiberHMM cannot parse, a repeated section), or the
+    annotation tag the read track reads (MA, else Ma) holds no non-empty call group beside legacy calls (peaks' MA
+    call rule then reads the legacy tags). Conservative: True when the tags cannot be read."""
+    try:
+        if needs_normalizing(read):
+            return True
+        tag = 'MA' if read.has_tag('MA') else 'Ma' if read.has_tag('Ma') else None
+        if tag is None or _ma_has_call_group(str(read.get_tag(tag))):
+            return False
+        return any(read.has_tag(t) for t in ('ns', 'nl', 'as', 'al'))
+    except Exception:
+        return True
+
+
 def normalize_annotations(read) -> None:
     """``RecordGate.normalize``'s rewrite, in place: an MA FiberHMM's parser rejects beside an Ma gives way to the Ma,
     and a repeated nuc/msp section with another quality spec is dropped with its AQ bytes and AN names."""
@@ -1130,7 +1146,21 @@ class RecordGate:
         duplicates are judged like any other (the browser's loader reads them all). ``read``: as the read track reads
         it (normalized)."""
         gap = self.max_terminal_gap
-        if gap is None or read.is_unmapped or read.is_secondary or read.reference_end is None:
+        if gap is None:
+            return False
+        return self._terminal_gap_probe(read, int(gap))
+
+    def terminal_gap_measure(self, read):
+        """What decides ``terminal_gap_rejects`` for ``read`` at every Max gap, at this gate's Min footprint quality:
+        None when no Max gap rejects it (never judged, or an explicit-evidence row), ``math.inf`` when every Max gap
+        does (Min footprint quality failed every footprint), else its terminal gap ``g`` (bp): Max gap ``T`` > 0
+        rejects it exactly when ``g > T``. ``read``: as ``terminal_gap_rejects`` takes it."""
+        measured: list = []
+        self._terminal_gap_probe(read, 1, measured)
+        return measured[0] if measured else None
+
+    def _terminal_gap_probe(self, read, gap: int, measured=None) -> bool:
+        if read.is_unmapped or read.is_secondary or read.reference_end is None:
             return False          # the browser's loader reads no unmapped or secondary record (never judged)
         from fiberhmm.scan.peaks_reads import TERMINAL_GAP_THRESHOLD, _record_tiles, legacy_frame, lift_hidden_predicate
         ctx = self._context(read.header)
@@ -1152,8 +1182,11 @@ class RecordGate:
                           group_frame=ctx['frame'], hide_terminal_gaps=False,
                           terminal_gap_threshold=TERMINAL_GAP_THRESHOLD, short_terminal_footprint_bp=0,
                           min_fp_quality=self.min_fp_quality, molecular_layers=frozenset(), ma_call_rule=True,
-                          terminal_gap_rule=int(gap), gap_rejected=rejected, record_scoped=True)
+                          terminal_gap_rule=int(gap), gap_rejected=rejected, record_scoped=True,
+                          gap_measured=measured)
         except Exception:
+            if measured is not None:
+                measured.clear()
             return False
         return bool(rejected)
 

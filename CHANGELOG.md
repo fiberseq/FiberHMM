@@ -26,6 +26,11 @@
   only), and `max_terminal_gap` (FiberBrowser's Max gap: leave out records
   whose first or last call lies further than this many bp from the alignment
   end; off by default).
+- Scan manifests record `units.max_terminal_gap_seen`: per unit, the largest
+  terminal gap among the records its results depend on, at the policy's Min
+  footprint quality (null when the unit is not reusable), with nuc's
+  calibration regions measured separately. FiberBrowser uses it to reuse a
+  scan for a view with Max gap on. It does not enter the scan ID.
 - Python API: `haplotypes_from_bams(..., admission='read_policy')` and
   `molecule_table(..., haplotype_admission='read_policy')`;
   `ScanInputs(..., empty_calibration='no_data')`.

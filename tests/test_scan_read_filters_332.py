@@ -1690,3 +1690,209 @@ def test_peaks_rows_follow_max_gap_not_the_drawn_threshold(tmp_path):
         loose = compact_rows(bam, 'chrT', 0, 2000, record_gate=record_gate({'max_terminal_gap': 700}, [path]))
         tight = compact_rows(bam, 'chrT', 0, 2000, record_gate=record_gate({'max_terminal_gap': 300}, [path]))
     assert plain == [] and [r['id'] for r in loose] == ['gap585'] and tight == []
+
+
+# ------------------------------------------------------------------ max_terminal_gap_seen (CLI scan reuse, Option A)
+def _gap_fixture_paths(tmp_path):
+    from golden331 import REAL
+    return [_gap_records(tmp_path), _lift_gap_records(tmp_path),
+            str(Path(__file__).parent / 'fixtures' / 'fibertools_frame' / 'ft0.6.2_addnuc_fire.bam'),
+            str(REAL['fh321_ft13']), str(REAL['fh300'])]
+
+
+def test_terminal_gap_measure_decides_the_verdict(tmp_path):
+    """A record's measure decides the Max gap verdict at every threshold: ``g > T`` (inf: every T; None: none)."""
+    import math
+    from fiberhmm.scan.read_filters import RecordGate
+    measured = 0
+    for path in _gap_fixture_paths(tmp_path):
+        with pysam.AlignmentFile(path) as bam:
+            records = list(bam.fetch(until_eof=True))
+        for floor in (0, 100):
+            probe = RecordGate({'min_fp_quality': floor, 'max_terminal_gap': 1})
+            for r in records:
+                m = probe.terminal_gap_measure(probe._normalized_view(r))
+                assert m is None or m == math.inf or isinstance(m, int)
+                thresholds = {1, 50, 200, 350, 500, 5000}
+                if isinstance(m, int):
+                    thresholds |= {t for t in (m - 1, m, m + 1) if t > 0}
+                    measured += 1
+                for t in sorted(thresholds):
+                    gate = record_gate({'max_terminal_gap': t, 'min_fp_quality': floor}, [path])
+                    want = m is not None and (m == math.inf or m > t)
+                    assert gate.terminal_gap_rejects(gate._normalized_view(r)) == want, (path, r.query_name, floor, t, m)
+    assert measured > 30
+
+
+def _scan_gap_seen(path, out, filters, unit_bp=2000, modules=('peaks',), paths=None):
+    from fiberhmm.scan import plan, run_units
+    with pysam.AlignmentFile(path) as bam:
+        contigs = {bam.references[0]: bam.lengths[0]}
+    planned = plan(contigs, genome=True, unit_bp=unit_bp, stride_bp=unit_bp)
+    run_units([{'dataset_id': 'x', 'paths': list(paths or [path])}], planned, modules=list(modules), out=out,
+              annotate=False, read_policy={'filters': filters}, cores=1)
+    units = {u.unit_id: u for u in planned[0]}
+    return json.loads((Path(out) / 'manifest.json').read_text()), units
+
+
+def _reach(units, unit_id):
+    """The spans a unit's value covers: its own and its planned neighbours' (seams, the peaks stitch)."""
+    u = units[unit_id]
+    return [(units[n].start, units[n].end) for n in (unit_id, u.left, u.right) if n in units]
+
+
+def test_max_terminal_gap_seen_matches_the_browser(tmp_path):
+    """Per unit, max_terminal_gap_seen is the smallest Max gap at which FiberBrowser's verdict
+    (signal_bam_input.terminal_gap_rejected) hides none of the records it covers (the read policy's, duplicates
+    included, over the unit and its planned neighbours): at it none, one bp under it some; null: some at every Max
+    gap."""
+    from test_scan_read_filters import _browser
+    _browser()
+    from services.compact_read_loader import gap_record_key
+    from services.signal_bam_input import terminal_gap_rejected
+    from fiberhmm.scan.reads import resolve_read_policy as resolve
+    checked = 0
+    for k, path in enumerate(_gap_fixture_paths(tmp_path)):
+        for floor in (0, 100):
+            filters = {'min_fp_quality': floor} if floor else {}
+            manifest, units = _scan_gap_seen(path, tmp_path / f'scan{k}_{floor}', filters)
+            seen = manifest['units']['max_terminal_gap_seen']
+            assert manifest['units']['max_terminal_gap_seen_min_fp_quality'] == floor
+            admit = dict(resolve({'filters': filters})['filters'], duplicates='include')
+            with pysam.AlignmentFile(path) as bam:
+                chrom = bam.references[0]
+                for unit_id, value in seen.items():
+                    recs = {}
+                    for a, b in _reach(units, unit_id):
+                        for r in bam.fetch(chrom, a, b):
+                            if passes(r, admit):
+                                recs[gap_record_key(r)] = r
+
+                    def hidden(t):
+                        return bool(recs) and bool(terminal_gap_rejected(path, chrom, 0, 0, t, records=list(recs.values()),
+                                                                         min_fp_quality=floor))
+                    if value is None:
+                        assert hidden(10 ** 7), (path, unit_id)
+                    else:
+                        assert not hidden(max(1, value)), (path, unit_id, value)
+                        if value >= 2:
+                            assert hidden(value - 1), (path, unit_id, value)
+                    checked += 1
+    assert checked >= 10
+
+
+def test_max_terminal_gap_seen_is_no_part_of_the_scan_id(tmp_path, edge):
+    """The field is recorded beside the plan, not in the scan's key: the scan ID and every output stay 3.3.1's
+    (--continue accepts the scan); a unit survey a caller supplies (or an older FiberHMM wrote) has no measure: null."""
+    from fiberhmm.scan import plan, run_units
+    from fiberhmm.scan.runner import scan_id_of
+    p = plan({'chr1': 6000}, genome=True, unit_bp=2000, stride_bp=2000)
+    ds = [{'dataset_id': 'x', 'paths': [edge['first']]}]
+    run_units(ds, p, modules=['peaks'], out=tmp_path / 'a', annotate=False, cores=1)
+    m = json.loads((tmp_path / 'a' / 'manifest.json').read_text())
+    seen = m['units']['max_terminal_gap_seen']
+    assert m['units']['max_terminal_gap_seen_min_fp_quality'] == 0 and 'max_terminal_gap_seen' not in m
+    assert 'max_terminal_gap_seen_calibration' not in m['units']          # peaks reads no records to calibrate
+    assert sorted(seen) == sorted(u.unit_id for u in p[0])
+    assert all(isinstance(v, int) and v >= 0 for v in seen.values())
+    bare = dict(m, units={k: v for k, v in m['units'].items() if not k.startswith('max_terminal_gap_seen')})
+    assert scan_id_of(bare) == m['scan_id'] == scan_id_of(m)
+    run_units(ds, p, modules=['peaks'], out=tmp_path / 'a', annotate=False, cores=1, continue_run=True)
+    assert json.loads((tmp_path / 'a' / 'manifest.json').read_text())['scan_id'] == m['scan_id']
+    # a caller's survey is not measured here, even when it carries the key
+    supplied = {u.unit_id: dict(records=1, callable={}, max_terminal_gap_seen=0) for u in p[0]}
+    run_units(ds, p, modules=['peaks'], out=tmp_path / 'b', annotate=False, cores=1, unit_surveys=supplied)
+    other = json.loads((tmp_path / 'b' / 'manifest.json').read_text())
+    assert set(other['units']['max_terminal_gap_seen'].values()) == {None}
+
+
+def _odd_null(seen, units, at, odd, length=1000):
+    for unit_id, value in seen.items():
+        hits = [n for n in odd if any(at[n] < b and at[n] + length > a for a, b in _reach(units, unit_id))]
+        assert (value is None) == bool(hits), (unit_id, value, hits)
+
+
+def test_max_terminal_gap_seen_is_null_where_a_read_filter_would_read_a_record_otherwise(tmp_path):
+    """FiberBrowser's reuse requirement: a unit holding a record that any active read filter would read otherwise
+    than a defaults scan (an MA FiberHMM cannot parse, a repeated section, an MA with no call group beside legacy
+    calls) is not reusable (null), nor are its neighbours; a filtered scan already reads it so, and measures it."""
+    from fiberhmm.scan.read_filters import gate_reads_differently
+    ok_ma = {'MA': '1000;nuc.Q:101-147,801-147', 'AQ': [200, 200]}
+    recs = [('ok', 0, '1000M', 100, ok_ma),
+            ('unparsable', 0, '1000M', 8100, {'MA': 'garbage;nuc.Q:101-147', 'ns': [100], 'nl': [147]}),
+            ('repeated', 0, '1000M', 12100, {'MA': '1000;nuc.Q:101-147;nuc.Q:801-147', 'AQ': [200, 200]}),
+            ('empty_beside_legacy', 0, '1000M', 15100, {'MA': '1000;nuc.Q:', 'ns': [100, 800], 'nl': [147, 147]}),
+            ('empty_alone', 0, '1000M', 3100, {'MA': '1000;nuc.Q:'}),
+            # FiberBrowser's case: empty call groups beside legacy calls near both ends (peaks differ gated/ungated)
+            ('empty_groups_legacy', 0, '1000M', 18100, {'MA': '1000;nuc.:;msp.:', 'ns': [20, 830], 'nl': [147, 147]})]
+    path = _bam(tmp_path / 'odd.bam', recs)
+    flags = {n: gate_reads_differently(r) for n, r in _records(path).items()}
+    assert flags == dict(ok=False, unparsable=True, repeated=True, empty_beside_legacy=True, empty_alone=False,
+                         empty_groups_legacy=True)
+    manifest, units = _scan_gap_seen(path, tmp_path / 'scan', {})
+    seen = manifest['units']['max_terminal_gap_seen']
+    _odd_null(seen, units, {n: start for n, _f, _c, start, _t in recs},
+              ('unparsable', 'repeated', 'empty_beside_legacy', 'empty_groups_legacy'))
+    assert any(v is None for v in seen.values()) and any(isinstance(v, int) for v in seen.values())
+    # a filtered scan reads every record the read track's way already: nothing to null for (its gaps are measured)
+    filtered, _ = _scan_gap_seen(path, tmp_path / 'filtered', {'max_terminal_gap': 10_000_000})
+    assert all(isinstance(v, int) for v in filtered['units']['max_terminal_gap_seen'].values())
+
+
+def test_max_terminal_gap_seen_is_null_where_min_footprint_quality_empties_a_record(tmp_path):
+    """A record Min footprint quality empties is left out at every Max gap: its unit (and neighbours) null; a clean
+    unit gets its int. (A primary it empties is already left out by the policy's call rule, so it counts for
+    nothing; a supplementary is kept, and Max gap hides it.)"""
+    from fiberhmm.scan.reads import resolve_read_policy as resolve
+    low = {'MA': '1000;nuc.Q:101-147,801-147', 'AQ': [20, 30]}
+    recs = [('ok', 0, '1000M', 100, {'MA': '1000;nuc.Q:101-147,801-147', 'AQ': [200, 200]}),
+            ('primary_low', 0, '1000M', 6100, low),
+            ('supp_low', 0x800, '1000M', 12100, low)]
+    path = _bam(tmp_path / 'q.bam', recs)
+    policy = resolve({'filters': {'min_fp_quality': 100}})['filters']
+    got = _records(path)
+    assert not passes(got['primary_low'], policy) and passes(got['supp_low'], policy)
+    manifest, units = _scan_gap_seen(path, tmp_path / 'scan', {'min_fp_quality': 100})
+    assert manifest['units']['max_terminal_gap_seen_min_fp_quality'] == 100
+    seen = manifest['units']['max_terminal_gap_seen']
+    _odd_null(seen, units, {n: start for n, _f, _c, start, _t in recs}, ('supp_low',))
+    assert seen['chrT:0-2000'] == seen['chrT:2000-4000'] == 100      # first call 100 bp in, last 53 bp from the end
+    assert seen['chrT:4000-6000'] == 0                               # primary_low: left out by the policy
+
+
+def test_max_terminal_gap_seen_covers_duplicates_shared_records_and_calibration(tmp_path):
+    """Codex E11: the consensus loaders read duplicates the policy leaves out (measured); a record two files of one
+    dataset both hold is replayed per file once any filter is on (null); nuc's calibration reads its own regions
+    (units.max_terminal_gap_seen_calibration)."""
+    near = {'MA': '1000;nuc.Q:101-147,801-147', 'AQ': [200, 200]}
+    far = {'MA': '1000;nuc.Q:601-147', 'AQ': [200]}
+    path = _bam(tmp_path / 'd.bam', [('near', 0, '1000M', 100, near), ('far_dup', 0x400, '1000M', 6100, far)])
+    manifest, units = _scan_gap_seen(path, tmp_path / 'dup', {})
+    seen = manifest['units']['max_terminal_gap_seen']
+    assert seen['chrT:6000-8000'] == 600 and seen['chrT:0-2000'] == 100
+    # the same record in two files of one dataset
+    other = _bam(tmp_path / 'e.bam', [('near', 0, '1000M', 100, near)])
+    manifest, units = _scan_gap_seen(path, tmp_path / 'two', {}, paths=[path, other])
+    seen = manifest['units']['max_terminal_gap_seen']
+    assert seen['chrT:0-2000'] is None and seen['chrT:2000-4000'] is None and seen['chrT:6000-8000'] == 600
+
+
+def test_max_terminal_gap_seen_calibration_measures_the_calibration_regions(tmp_path, edge):
+    """nuc calibrates on its own regions (data-wide by default, beyond the planned units): its records are measured
+    on their own (units.max_terminal_gap_seen_calibration['nuc']), as a unit's are."""
+    from fiberhmm.scan import plan, run_units
+    from fiberhmm.scan.reads import GapSurvey, resolve_read_policy as resolve
+    p = plan({'chr1': 6000}, regions=[('chr1', 0, 2000)], unit_bp=2000, stride_bp=2000)
+    run_units([{'dataset_id': 'x', 'paths': [edge['first']]}], p, modules=['nuc'], out=tmp_path / 'n',
+              annotate=False, cores=1)
+    m = json.loads((tmp_path / 'n' / 'manifest.json').read_text())
+    regions = json.loads((tmp_path / 'n' / 'nuc' / 'extra' / 'calibration.json').read_text())['regions']['x']
+    gaps = GapSurvey(resolve({})['filters'])
+    gaps.new_dataset(1)
+    with pysam.AlignmentFile(edge['first']) as bam:
+        for text in regions:
+            chrom, _c, span = text.rpartition(':')
+            a, _d, b = span.partition('-')
+            for r in bam.fetch(chrom, int(a), int(b)):
+                gaps.add(r)
+    assert isinstance(gaps.value, int) and m['units']['max_terminal_gap_seen_calibration'] == {'nuc': gaps.value}

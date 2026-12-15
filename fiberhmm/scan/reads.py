@@ -6,8 +6,10 @@ outputs and annotation) and the full-alignment modules (peaks, nuc).
 """
 from __future__ import annotations
 
+import math
+
 import copy
-from typing import Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from .identity import molecule_id, record_sha256
 from .types import Dataset, RecordRef, ScanUnit
@@ -226,16 +228,20 @@ def unit_survey(datasets: Sequence[Dataset], unit: ScanUnit, read_policy: Mappin
     records = 0
     chimeras_skipped = 0
     callable_runs = {}
+    # manifest units.max_terminal_gap_seen: FiberBrowser reuses the scan for a view whose Max gap is at least it
+    gaps = GapSurvey(filters)
     for ds in datasets:
         delta = np.zeros(zlen + 1, dtype=np.int64)
         lefts, rights = [], []
-        for path in ds.paths:
+        gaps.new_dataset(len(ds.paths))
+        for file_index, path in enumerate(ds.paths):
             with pysam.AlignmentFile(path, 'rb') as bam:
                 if unit.chrom not in bam.references:
                     continue
                 for read in bam.fetch(unit.chrom, unit.start, unit.end):
                     if read.is_unmapped:
                         continue
+                    gaps.add(read, file_index)
                     # Emptiness counts every mapped record, whatever the filters: a module may admit records
                     # the read policy leaves out (peaks with include_duplicates, say).
                     records += 1
@@ -269,7 +275,79 @@ def unit_survey(datasets: Sequence[Dataset], unit: ScanUnit, read_policy: Mappin
             for a, b in zip(np.where(d == 1)[0], np.where(d == -1)[0]):
                 runs.append([int(a) + unit.zone_start, int(b) + unit.zone_start])
         callable_runs[ds.dataset_id] = runs
-    return dict(records=records, callable=callable_runs, chimeras_skipped=chimeras_skipped)
+    return dict(records=records, callable=callable_runs, chimeras_skipped=chimeras_skipped,
+                max_terminal_gap_seen=gaps.value)
+
+
+class GapSurvey:
+    """``max_terminal_gap_seen`` over the records given (``add``): the largest terminal gap among them, as
+    ``max_terminal_gap`` measures it (``RecordGate.terminal_gap_measure``) at the policy's Min footprint quality, or
+    None (not reusable) once one of them is a record every Max gap rejects, a record an active read filter would read
+    otherwise than this scan (``gate_reads_differently``; only when the policy's own gate is inactive), or a record
+    two files of one dataset both hold (a filtered scan replays each file's copy on its own). The records measured are
+    those the read policy keeps, duplicates included (the consensus loaders read duplicates the policy leaves out)."""
+
+    def __init__(self, filters: Mapping):
+        from .read_filters import gate_reads_differently
+        self._differs = gate_reads_differently
+        self.gate = terminal_gap_gate(filters)
+        policy_gate = _policy_gate(filters)
+        self.plain = policy_gate is None or not policy_gate.active
+        self.value: Optional[int] = 0
+        self._admit = dict(filters, duplicates='include')
+        self._files: Dict[tuple, int] = {}
+        self._multi = False
+
+    def new_dataset(self, n_files: int) -> None:
+        self._files = {}
+        self._multi = n_files > 1
+
+    def add(self, read, file_index: int = 0) -> None:
+        if self.value is None or read.is_unmapped or not passes(read, self._admit):
+            return
+        if self._multi:
+            key = (read.query_name, int(read.flag), int(read.reference_start), read.cigarstring)
+            if self._files.setdefault(key, file_index) != file_index:
+                self.value = None
+                return
+        if self.plain and self._differs(read):
+            self.value = None
+            return
+        g = self.gate.terminal_gap_measure(self.gate._normalized_view(read))
+        if g == math.inf:
+            self.value = None
+        elif g is not None and g > self.value:
+            self.value = int(g)
+
+
+def combine_gaps(values) -> Optional[int]:
+    """``max_terminal_gap_seen`` of several sources: None when any is None (not reusable or not measured)."""
+    out = 0
+    for v in values:
+        if v is None:
+            return None
+        out = max(out, int(v))
+    return out
+
+
+def terminal_gap_gate(filters: Mapping):
+    """The gate that measures records' terminal gaps (``RecordGate.terminal_gap_measure``) at the read policy's
+    effective Min footprint quality: FiberBrowser's Max gap rule, as ``max_terminal_gap`` applies it."""
+    from .read_filters import RecordGate
+    floor = gap_floor(filters)
+    hit = _GAP_GATES.get(floor)
+    if hit is None:
+        hit = _GAP_GATES[floor] = RecordGate({'min_fp_quality': floor, 'max_terminal_gap': 1})
+    return hit
+
+
+def gap_floor(filters: Mapping) -> int:
+    """The read policy's effective Min footprint quality (the floor ``max_terminal_gap_seen`` is measured at)."""
+    from .read_filters import normalize_filters
+    return int(normalize_filters({'min_fp_quality': filters.get('min_fp_quality', 0)})['min_fp_quality'])
+
+
+_GAP_GATES: Dict[int, Any] = {}
 
 
 def overlapping_records(datasets: Sequence[Dataset], unit: ScanUnit, read_policy: Mapping):

@@ -291,6 +291,7 @@ def finalize(out: Path, manifest: dict, datasets, reference: Mapping[str, int], 
     manifest['status'] = dict(units_total=len(units), units_done=done, units_empty=empty,
                               units_failed=sorted(k for k, v in status.items() if v in ('failed', 'planned')),
                               seams_open=seams_open, seam_components=seam_components, open_ends=open_ends)
+    _record_gap_seen(manifest, units, surveys, datasets, calibrations)
     if not_carried:
         # records of inputs without a molecular-coordinate declaration whose calls could not be carried into
         # molecular frame: no molecule-wide output (per module)
@@ -648,3 +649,46 @@ def _abort_annotated(handles):
                 os.unlink(p)
             except OSError:
                 pass
+
+
+def _record_gap_seen(manifest: dict, units, surveys, datasets, calibrations) -> None:
+    """manifest units.max_terminal_gap_seen (FiberHMM 3.3.2; not part of the scan's key): per unit, the measure of
+    its records (``reads.GapSurvey``) folded with its two planned neighbours' (seam reconciliation and the peaks
+    stitch read their results); a unit not measured (a survey the caller supplied, or an older FiberHMM's) is None.
+    A view whose Max gap is at least a unit's value, at the same Min footprint quality, hides none of the records the
+    unit's results depend on and reads them as this scan did. ``units.max_terminal_gap_seen_calibration``: per
+    module whose calibration reads records over its own regions (nuc), the same measure over those records."""
+    from .reads import GapSurvey, combine_gaps, gap_floor
+    own = {u.unit_id: (surveys[u.unit_id] or {}).get('max_terminal_gap_seen') for u in units}
+    planned = set(own)
+    seen = {}
+    for u in sorted(units, key=lambda x: x.unit_id):
+        seen[u.unit_id] = combine_gaps([own[u.unit_id]] + [own[n] for n in (u.left, u.right) if n in planned])
+    filters = manifest['read_policy']['filters']
+    block = dict(manifest['units'])
+    block['max_terminal_gap_seen'] = seen
+    block['max_terminal_gap_seen_min_fp_quality'] = gap_floor(filters)
+    by_module = {}
+    for name, cal in sorted((calibrations or {}).items()):
+        regions = cal.get('regions') if isinstance(cal, dict) else None
+        if not isinstance(regions, dict) or not regions:
+            continue
+        import pysam
+        gaps = GapSurvey(filters)
+        for ds in datasets:
+            spans = []
+            for text in regions.get(ds.dataset_id) or ():
+                chrom, _c, span = str(text).rpartition(':')
+                a, _d, b = span.partition('-')
+                spans.append((chrom, int(a), int(b)))
+            gaps.new_dataset(len(ds.paths))
+            for file_index, path in enumerate(ds.paths):
+                with pysam.AlignmentFile(path, 'rb') as bam:
+                    for chrom, a, b in spans:
+                        if chrom in bam.references:
+                            for read in bam.fetch(chrom, a, b):
+                                gaps.add(read, file_index)
+        by_module[name] = gaps.value
+    if by_module:
+        block['max_terminal_gap_seen_calibration'] = by_module
+    manifest['units'] = block

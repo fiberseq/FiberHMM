@@ -34,6 +34,10 @@ LOCK = '.scan.lock'
 RUN_JSON = 'run.json'
 WORK = 'work'
 UNIT_MARKER_SCHEMA = 'fiberhmm.scan.unit.v1'
+#: The manifest ``units`` entries recorded beside the plan, not part of the scan's key (``scan_id``, --continue):
+#: the unit count, and each unit's largest terminal gap among the records kept (FiberHMM 3.3.2) with its quality floor.
+UNITS_UNKEYED = ('count', 'max_terminal_gap_seen', 'max_terminal_gap_seen_min_fp_quality',
+                 'max_terminal_gap_seen_calibration')
 
 
 class ScanRefused(ValueError):
@@ -288,7 +292,7 @@ def _module_block(name, mod, settings, calibration_sha, policy=None) -> dict:
 
 
 def scan_id_of(manifest: Mapping[str, Any]) -> str:
-    units = {k: v for k, v in manifest['units'].items() if k != 'count'}
+    units = {k: v for k, v in manifest['units'].items() if k not in UNITS_UNKEYED}
     key = [manifest['schema'], manifest['reference']['contigs_sha256'],
            [[d['ordinal'], d['dataset_id'], d['chemistry'], [f['content_id'] for f in d['files']]]
             for d in manifest['datasets']],
@@ -438,6 +442,7 @@ def run_unit_task(spec: dict) -> dict:
             survey_dir.mkdir(parents=True)
             if spec.get('survey') is not None:
                 survey = dict(spec['survey'])  # supplied by the caller (run_units unit_surveys)
+                survey.pop('max_terminal_gap_seen', None)   # not measured here: the unit is not reusable
             else:
                 survey = unit_survey(datasets, unit, inputs.read_policy) if datasets else dict(records=-1, callable={})
             _write_json(survey_dir / 'survey.json', survey)
@@ -719,7 +724,7 @@ def _check_continue(out: Path, manifest: dict, continue_run: bool, base: str, ex
 def _key_view(manifest, key):
     value = manifest.get(key)
     if key == 'units' and isinstance(value, dict):
-        return {k: v for k, v in value.items() if k != 'count'}
+        return {k: v for k, v in value.items() if k not in UNITS_UNKEYED}
     if key == 'datasets' and isinstance(value, list):
         return [[d.get('ordinal'), d.get('chemistry'), [f.get('content_id') for f in d.get('files', [])]] for d in value]
     if key == 'modules' and isinstance(value, dict):
