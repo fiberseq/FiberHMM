@@ -22,6 +22,8 @@ This module is a port: names and rules follow FiberBrowser's. It never imports F
 """
 from __future__ import annotations
 
+import functools
+
 import array
 import copy
 import hashlib
@@ -120,7 +122,12 @@ def _strand_index(head: str) -> int:
 
 def ma_tag_is_spec(ma) -> bool:
     """Whether an MA/Ma value parses as FiberHMM's ``parse_ma_tag`` parses it (FiberBrowser ``ma_tag_is_spec``)."""
-    pieces = str(ma).split(';')
+    return _ma_tag_is_spec(str(ma))
+
+
+@functools.lru_cache(maxsize=2048)
+def _ma_tag_is_spec(ma: str) -> bool:
+    pieces = ma.split(';')
     try:
         int(pieces[0])
     except ValueError:
@@ -134,6 +141,7 @@ def ma_tag_is_spec(ma) -> bool:
     return True
 
 
+@functools.lru_cache(maxsize=2048)
 def _ma_has_call_group(ma: str) -> bool:
     if not ma_tag_is_spec(ma):
         return False

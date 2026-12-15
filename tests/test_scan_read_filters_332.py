@@ -1652,6 +1652,14 @@ def test_max_terminal_gap_reaches_the_consensus_loaders_and_scans(tmp_path, edge
     assert out['gap']['scan_id'] != out['plain']['scan_id']
 
 
+def _browser_rejects(key, gone) -> bool:
+    """Whether FiberBrowser's verdict set holds the record. FiberBrowser 96ed227a8 keys a hard-clipped
+    supplementary by the scoped record its loader judges (its CIGAR's H as S); earlier heads by the record's own."""
+    if key in gone:
+        return True
+    return len(key) == 5 and isinstance(key[4], str) and 'H' in key[4] and key[:4] + (key[4].replace('H', 'S'),) in gone
+
+
 def test_max_terminal_gap_matches_the_browser(tmp_path):
     """FiberBrowser's record-path decision (signal_bam_input.terminal_gap_rejected: its read loader's own) on the
     same records: synthetic edge cases, FiberBrowser's Max gap fixture, and the real-tool fixtures."""
@@ -1675,7 +1683,7 @@ def test_max_terminal_gap_matches_the_browser(tmp_path):
                 gate = record_gate({'max_terminal_gap': threshold, 'min_fp_quality': floor}, [path])
                 for r in records:
                     mine = gate.terminal_gap_rejects(gate._normalized_view(r))
-                    assert mine == (gap_record_key(r) in gone), (path, threshold, floor, r.query_name)
+                    assert mine == _browser_rejects(gap_record_key(r), gone), (path, threshold, floor, r.query_name)
                     checked += 1
     assert checked > 100
 

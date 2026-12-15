@@ -241,7 +241,7 @@ def unit_survey(datasets: Sequence[Dataset], unit: ScanUnit, read_policy: Mappin
                 for read in bam.fetch(unit.chrom, unit.start, unit.end):
                     if read.is_unmapped:
                         continue
-                    gaps.add(read, file_index)
+                    gaps.add(read, file_index, path)
                     # Emptiness counts every mapped record, whatever the filters: a module may admit records
                     # the read policy leaves out (peaks with include_duplicates, say).
                     records += 1
@@ -296,28 +296,54 @@ class GapSurvey:
         self.value: Optional[int] = 0
         self._admit = dict(filters, duplicates='include')
         self._files: Dict[tuple, int] = {}
+        self._sigs: Dict[str, tuple] = {}
         self._multi = False
+
+    def _signature(self, path) -> tuple:
+        """The file's identity for the measure cache (a rewritten file is another file)."""
+        sig = self._sigs.get(path)
+        if sig is None:
+            import os
+            try:
+                st = os.stat(path)
+                sig = (str(path), st.st_size, st.st_mtime_ns)
+            except OSError:
+                sig = (str(path), None, None)
+            self._sigs[path] = sig
+        return sig
 
     def new_dataset(self, n_files: int) -> None:
         self._files = {}
         self._multi = n_files > 1
 
-    def add(self, read, file_index: int = 0) -> None:
+    def add(self, read, file_index: int = 0, path: Optional[str] = None) -> None:
+        """Measure ``read`` (of ``path``, file ``file_index`` of the current dataset). A record overlapping several
+        units is measured once per process (``path`` given): cached by file and alignment."""
         if self.value is None or read.is_unmapped or not passes(read, self._admit):
             return
-        if self._multi:
-            key = (read.query_name, int(read.flag), int(read.reference_start), read.cigarstring)
-            if self._files.setdefault(key, file_index) != file_index:
-                self.value = None
-                return
-        if self.plain and self._differs(read):
+        ident = (read.query_name, int(read.flag), int(read.reference_start), read.cigarstring)
+        if self._multi and self._files.setdefault(ident, file_index) != file_index:
             self.value = None
             return
-        g = self.gate.terminal_gap_measure(self.gate._normalized_view(read))
-        if g == math.inf:
+        key = (self._signature(path), self.gate.min_fp_quality, self.plain, read.reference_end) + ident \
+            if path else None
+        g = _MEASURES.get(key, _UNSEEN) if key else _UNSEEN
+        if g is _UNSEEN:
+            g = _DIFFERS if self.plain and self._differs(read) else \
+                self.gate.terminal_gap_measure(self.gate._normalized_view(read))
+            if key:
+                if len(_MEASURES) > 500_000:
+                    _MEASURES.clear()
+                _MEASURES[key] = g
+        if g is _DIFFERS or g == math.inf:
             self.value = None
         elif g is not None and g > self.value:
             self.value = int(g)
+
+
+_MEASURES: Dict[tuple, Any] = {}
+_UNSEEN = object()
+_DIFFERS = object()
 
 
 def combine_gaps(values) -> Optional[int]:

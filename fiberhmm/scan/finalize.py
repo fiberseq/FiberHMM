@@ -687,7 +687,7 @@ def _record_gap_seen(manifest: dict, units, surveys, datasets, calibrations) -> 
                     for chrom, a, b in spans:
                         if chrom in bam.references:
                             for read in bam.fetch(chrom, a, b):
-                                gaps.add(read, file_index)
+                                gaps.add(read, file_index, path)
         by_module[name] = gaps.value
     if by_module:
         block['max_terminal_gap_seen_calibration'] = by_module
