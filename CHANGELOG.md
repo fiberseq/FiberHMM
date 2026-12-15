@@ -26,6 +26,10 @@
   only), and `max_terminal_gap` (FiberBrowser's Max gap: leave out records
   whose first or last call lies further than this many bp from the alignment
   end; off by default).
+- `fiberhmm-scan --parameters browser_defaults`: a shipped preset equal to
+  FiberBrowser's default read policy (Min footprints 5, uncalled reads hidden,
+  Max gap 500), so the browser reuses the scan at its default settings.
+  FiberHMM's own defaults are unchanged.
 - Scan manifests record `units.max_terminal_gap_seen`: per unit, the largest
   terminal gap among the records its results depend on, at the policy's Min
   footprint quality (null when the unit is not reusable), with nuc's

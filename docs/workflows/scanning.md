@@ -186,6 +186,27 @@ The molecule caps (`--max-discovery-molecules`,
 as they do to those commands; an fp or nfr unit then gives the same rows as
 `fiberhmm-consensus` or `fiberhmm-nfr` run on that window with the same caps.
 
+To make a scan that FiberBrowser reuses at its default settings, pass the
+shipped preset by name:
+
+```bash
+fiberhmm-scan --bam reads.bam --genome --parameters browser_defaults -o scan_dir
+```
+
+`browser_defaults` is FiberBrowser's default read policy. It hides reads with
+fewer than 5 footprints, hides reads without footprint calls, and turns on Hide
+terminal gaps at a Max gap of 500 bp:
+
+```json
+{"read_policy": {"filters": {"max_terminal_gap": 500, "min_footprints": 5, "uncalled": "exclude"}}}
+```
+
+Its read policy is the one FiberBrowser's view scans use at default settings,
+so a scan made with it carries the scan key FiberBrowser gives a view at its
+defaults, and the browser can reuse it. FiberHMM's own defaults leave every
+read in. A file named like a
+preset takes precedence over it. In Python, use
+`fiberhmm.scan.presets.load_preset('browser_defaults')`.
 
 Python callers can supply `run_units(..., evidence=records)` or a callback
 returning records. Supply each dataset's `header`/`headers` and yield complete

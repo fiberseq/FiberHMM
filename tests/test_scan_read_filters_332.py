@@ -1896,3 +1896,63 @@ def test_max_terminal_gap_seen_calibration_measures_the_calibration_regions(tmp_
             for r in bam.fetch(chrom, int(a), int(b)):
                 gaps.add(r)
     assert isinstance(gaps.value, int) and m['units']['max_terminal_gap_seen_calibration'] == {'nuc': gaps.value}
+
+
+# ------------------------------------------------------------------ the browser_defaults parameters preset
+def test_browser_defaults_preset_by_name(tmp_path, edge):
+    """`--parameters browser_defaults` loads the shipped preset (a file of that name wins); an unknown name is a
+    usage error; FiberHMM's own defaults stay unfiltered."""
+    from fiberhmm.scan.cli import main
+    from fiberhmm.scan.presets import load_preset, preset_names
+    preset = load_preset('browser_defaults')
+    assert 'browser_defaults' in preset_names()
+    assert preset == {'read_policy': {'filters': {'max_terminal_gap': 500, 'min_footprints': 5, 'uncalled': 'exclude'}}}
+    assert 'filters' not in resolve_read_policy({}) or resolve_read_policy({})['filters'].get('max_terminal_gap') is None
+    args = ['--bam', edge['first'], '--region', 'chr1:0-6000', '--modules', 'peaks', '--no-annotate']
+    assert main(args + ['--parameters', 'browser_defaults', '-o', str(tmp_path / 'a')]) in (0, None)
+    m = json.loads((tmp_path / 'a' / 'manifest.json').read_text())
+    assert m['read_policy'] == resolve_read_policy(preset['read_policy'])
+    (tmp_path / 'f.json').write_text(json.dumps(preset))
+    assert main(args + ['--parameters', str(tmp_path / 'f.json'), '-o', str(tmp_path / 'b')]) in (0, None)
+    assert json.loads((tmp_path / 'b' / 'manifest.json').read_text())['scan_id'] == m['scan_id']
+    with pytest.raises(SystemExit):
+        main(args + ['--parameters', 'no_such_preset', '-o', str(tmp_path / 'c')])
+
+
+def test_browser_defaults_preset_is_the_browser_default_view_scan(tmp_path, monkeypatch):
+    """Drift test against FiberBrowser: its default view plan hands FiberHMM exactly the preset as its parameters file,
+    resolves the same read policy, and the scan its printed command makes has the preset's scan ID."""
+    import os
+    from test_scan_read_filters import _browser
+    _browser()
+    tests_dir = str(Path(os.environ['FIBERHMM_TEST_FIBERBROWSER']).parent / 'tests')
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
+    from types import SimpleNamespace as NS
+    from scan_fixtures import multi_locus_daf_bam
+    from models.domain import Dataset
+    from services.scan import planning
+    from fiberhmm.scan.cli import main
+    from fiberhmm.scan.presets import load_preset
+    monkeypatch.setenv('FIBERBROWSER_SCAN_CACHE_DIR', str(tmp_path / 'cache'))
+    bam = multi_locus_daf_bam(tmp_path / 'a.bam', seed=3, contig='chrT', length=140_000)
+    st = NS(datasets={}, chroms=[NS(name='chrT', size=140_000)], performance={'effective': 'standard'})
+    ds = Dataset('ds0', bam, label='DS0')
+    st.datasets[ds.id] = ds
+    plan = planning.build_plan(st, dict(datasets=sorted(st.datasets), scope='view', chrom='chrT', start=40_000,
+                                        end=60_000, modules=['peaks'], workers=1))
+    preset = load_preset('browser_defaults')
+    assert plan['cli']['parameters'] == preset
+    assert plan['read_policy'] == resolve_read_policy(preset['read_policy'])
+    args = list(plan['cli']['args'][1:])
+    i = args.index('--parameters')
+    (tmp_path / 'scan_parameters.json').write_text(json.dumps(plan['cli']['parameters']))
+    browser = args[:i + 1] + [str(tmp_path / 'scan_parameters.json')] + args[i + 2:]
+    named = args[:i + 1] + ['browser_defaults'] + args[i + 2:]
+    ids = []
+    for name, argv in (('browser', browser), ('named', named)):
+        o = argv.index('-o')
+        argv = argv[:o + 1] + [str(tmp_path / name)] + argv[o + 2:]
+        assert main(argv) in (0, None)
+        ids.append(json.loads((tmp_path / name / 'manifest.json').read_text())['scan_id'])
+    assert ids[0] == ids[1]

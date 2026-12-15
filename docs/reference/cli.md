@@ -758,7 +758,7 @@ Generated from each command's argparse definition by `python tools/gen_cli_refer
 | `--contigs` | — | With --genome: comma-separated contigs (default: every contig in the header) |
 | `--zones` | — | Scan only the genome-grid units whose owned zones meet this window (0-based, half-open; repeatable; implies --genome). Units keep their genome-grid spans (not clipped to the window), so their results are the genome scan's (the Python API's run_units(..., extend=True) reuses them across plans; --continue needs the same plan). FiberBrowser's view scans print this form |
 | `--modules` | `fp,nfr,peaks` | Comma-separated modules (default fp,nfr,peaks; nfr is an EXPERIMENTAL preview) |
-| `--parameters` | — | JSON {"fp": {...}, "nfr": {...}, "peaks": {...}, "read_policy": {...}}; see --schema |
+| `--parameters` | — | JSON {"fp": {...}, "nfr": {...}, "peaks": {...}, "read_policy": {...}}; see --schema. Or a shipped preset by name: browser_defaults (FiberBrowser's default read policy, so the browser reuses the scan at its default settings) |
 | `--nucreg-window` | — | Regularity window (default 2000) |
 | `--nucreg-step` | — | Window step = tile width (default 250) |
 | `--nucreg-signal` | — | Signal: raw m6A calls (default) or nucleosome-call occupancy Choices: `m6a`, `occupancy`. |

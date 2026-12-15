@@ -1,0 +1,1 @@
+{"read_policy": {"filters": {"max_terminal_gap": 500, "min_footprints": 5, "uncalled": "exclude"}}}

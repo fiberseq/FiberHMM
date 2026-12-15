@@ -47,7 +47,8 @@ def _parser():
     p.add_argument('--modules', default=DEFAULT_MODULES,
                    help=f'Comma-separated modules (default {DEFAULT_MODULES}; nfr is an EXPERIMENTAL preview)')
     p.add_argument('--parameters', help='JSON {"fp": {...}, "nfr": {...}, "peaks": {...}, "read_policy": {...}}; '
-                                        'see --schema')
+                                        'see --schema. Or a shipped preset by name: browser_defaults (FiberBrowser\'s '
+                                        'default read policy, so the browser reuses the scan at its default settings)')
     reg = p.add_argument_group('nuc regularity (MA nucreg; --modules nuc writes it by default)')
     reg.add_argument('--nucreg-window', type=int, metavar='BP', help='Regularity window (default 2000)')
     reg.add_argument('--nucreg-step', type=int, metavar='BP', help='Window step = tile width (default 250)')
@@ -179,6 +180,14 @@ def _load_json(parser, path, flag):
         parser.error(f'{flag} {path}: {error.strerror or error}')
     except ValueError as error:
         parser.error(f'{flag} {path}: not valid JSON ({error})')
+
+
+def _load_parameters(parser, value):
+    """--parameters: a JSON file, or a shipped preset by name (``fiberhmm.scan.presets``) when no such file exists."""
+    from fiberhmm.scan.presets import load_preset, preset_names
+    if not Path(value).expanduser().exists() and value in preset_names():
+        return load_preset(value)
+    return _load_json(parser, value, '--parameters')
 
 
 def _parse_region(parser, value, flag='--region'):
@@ -394,7 +403,7 @@ def _main(argv=None):
                 'interrupted scan there, add --continue)')
     params = {}
     if args.parameters:
-        params = _load_json(p, args.parameters, '--parameters')
+        params = _load_parameters(p, args.parameters)
         if not isinstance(params, dict):
             p.error('--parameters must hold a JSON object of module groups')
     if args.datasets and (args.input_type != 'called-bam' or args.signal_filters):
