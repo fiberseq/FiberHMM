@@ -1564,6 +1564,19 @@ def _gap_records(tmp_path):
     return _bam(tmp_path / 'gap.bam', recs)
 
 
+def _lift_gap_records(tmp_path):
+    """An unrepaired graph lift (ft pg-lift): primaries whose Yf marks a source supplementary are hidden, not judged."""
+    from test_scan_read_filters import HEADER
+    header = json.loads(json.dumps(HEADER))
+    header['PG'] = [{'ID': 'lift', 'PN': 'ft', 'CL': 'ft pg-lift x'}]
+    far = '1000;nuc.Q:601-147'
+    return _bam(tmp_path / 'lift.bam', [
+        ('lift_far', 0, '1000M', 100, {'MA': far, 'AQ': [200], 'Yf': 2048}),
+        ('lift_low', 0, '700S300M', 100, {'MA': '1000;nuc.Q:101-147', 'AQ': [20], 'Yf': 2048}),
+        ('lift_kept_far', 0, '1000M', 100, {'MA': far, 'AQ': [200], 'Yf': 0}),
+        ('lift_kept_low', 0, '1000M', 100, {'MA': '1000;nuc.Q:101-147,801-147', 'AQ': [20, 20], 'Yf': 0})], header)
+
+
 def _gap_verdicts(path, threshold, floor=0):
     gate = record_gate({'max_terminal_gap': threshold, 'min_fp_quality': floor}, [path])
     return {n: gate.terminal_gap_rejects(gate._normalized_view(r)) for n, r in _records(path).items()}
@@ -1601,6 +1614,12 @@ def test_max_terminal_gap_verdicts(tmp_path):
     low = ('all_low', 'all_low_supp', 'legacy_all_low')
     assert all(floor100[n] for n in low) and not any(at500[n] for n in low)
     assert not any(_gap_verdicts(path, 0, floor=100)[n] for n in low)          # Max gap off: no verdict
+    # an unrepaired lift's hidden ex-supplementaries are never judged (the browser's loader skips them; Codex E10)
+    lift = _lift_gap_records(tmp_path)
+    for floor in (0, 100):
+        got = _gap_verdicts(lift, 500, floor=floor)
+        assert not got['lift_far'] and not got['lift_low'] and got['lift_kept_far']
+        assert got['lift_kept_low'] == (floor == 100)
     recs = _records(path)
     filters = resolve_read_policy({'filters': {'max_terminal_gap': 500}})['filters']
     # (far_dup and far_secondary leave by the duplicates and secondary keys, as without Max gap)
@@ -1641,7 +1660,7 @@ def test_max_terminal_gap_matches_the_browser(tmp_path):
     from services.compact_read_loader import gap_record_key
     from services.signal_bam_input import terminal_gap_rejected
     from golden331 import REAL
-    fixtures = [(_gap_records(tmp_path), 'chrT', 0, 2000),
+    fixtures = [(_gap_records(tmp_path), 'chrT', 0, 2000), (_lift_gap_records(tmp_path), 'chrT', 0, 2000),
                 (str(Path(__file__).parent / 'fixtures' / 'fibertools_frame' / 'ft0.6.2_addnuc_fire.bam'), 'chrT', 0, 8000),
                 (str(REAL['fh321_ft13']), 'chrT', 0, 8000), (str(REAL['fh300']), 'chrT', 0, 8000)]
     checked = 0

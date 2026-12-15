@@ -1132,16 +1132,20 @@ class RecordGate:
         gap = self.max_terminal_gap
         if gap is None or read.is_unmapped or read.is_secondary or read.reference_end is None:
             return False          # the browser's loader reads no unmapped or secondary record (never judged)
-        from fiberhmm.scan.peaks_reads import TERMINAL_GAP_THRESHOLD, _record_tiles, legacy_frame
+        from fiberhmm.scan.peaks_reads import TERMINAL_GAP_THRESHOLD, _record_tiles, legacy_frame, lift_hidden_predicate
         ctx = self._context(read.header)
         if 'legacy' not in ctx:
             ctx['legacy'] = legacy_frame(read.header)
+        if 'lift_hidden' not in ctx:
+            ctx['lift_hidden'] = lift_hidden_predicate(read.header)
         rejected: list = []
         try:
             if read.is_supplementary:
                 read = _scope_hard_clipped(read)
                 if read is None:
                     return False          # a record the browser's load cannot scope: hidden there, not judged
+            if ctx['lift_hidden'] is not None and ctx['lift_hidden'](read):
+                return False              # an unrepaired lift's ex-supplementary: the browser's loader skips it (E10)
             # FiberBrowser's _GAP_LOAD (a record-scoped load): no hidden-gap geometry, no read-end stub drop, Min
             # footprint quality
             _record_tiles(read, int(read.reference_start), int(read.reference_end), legacy=ctx['legacy'],
