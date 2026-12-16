@@ -920,6 +920,35 @@ def _without_digests(value):
     return value
 
 
+def _without_gap_seen(captured: dict) -> dict:
+    """``captured`` (a golden capture) without the manifest units keys 3.3.2 records beside the plan
+    (``units.max_terminal_gap_seen*``, not part of the scan's key), after checking they are there: every planned unit
+    measured, with the policy's quality floor."""
+    import copy
+    out = copy.deepcopy(captured)
+    manifests = []
+
+    def walk(v):
+        if isinstance(v, dict):
+            if isinstance(v.get('manifest'), dict) and isinstance(v['manifest'].get('units'), dict):
+                manifests.append(v['manifest'])
+            for x in v.values():
+                walk(x)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x)
+    walk(out)
+    assert manifests, 'no manifest in the capture'
+    for m in manifests:
+        units = m['units']
+        seen = units.pop('max_terminal_gap_seen')
+        assert isinstance(seen, dict) and seen and all(v is None or (isinstance(v, int) and v >= 0)
+                                                       for v in seen.values())
+        assert isinstance(units.pop('max_terminal_gap_seen_min_fp_quality'), int)
+        units.pop('max_terminal_gap_seen_calibration', None)
+    return out
+
+
 def _located(value):
     """``value`` without what depends on where the checkout is: the nuc calibration record names its input files by
     absolute path, so its byte digest, and the scan ID that digests it (manifest, scan key, the annotated BAMs'
@@ -961,7 +990,7 @@ def test_defaults_equal_331(tmp_path, explicit):
     # differently in the last bits, so floats then compare within 1e-9 (6 significant digits for the consensus).
     exact = numpy.__version__ in golden['_env']['numpy'] and pysam.__version__ in golden['_env']['pysam']
     for name in ('fh321_ft13', 'fh300', 'locus_variant', 'edge', 'edge_ma', 'edge_repeat'):
-        g, w = _located(got[name]), _located(golden[name])
+        g, w = _located(_without_gap_seen(got[name])), _located(golden[name])
         if exact:
             assert g == w, name
             continue

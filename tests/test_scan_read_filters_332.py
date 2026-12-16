@@ -1516,10 +1516,10 @@ def test_pre_331_keys_equal_331(tmp_path):
     revision), manifests, calibration records, tables and annotated BAMs (tests/golden331.capture_legacy_keys, the
     golden written with 3.3.1's code at 56eb567c). Only the 3.3.1-or-later filter keys change scan IDs."""
     from golden331 import capture_legacy_keys
-    from test_scan_read_filters import _located, _same_value, _without_digests
+    from test_scan_read_filters import _located, _same_value, _without_digests, _without_gap_seen
     import numpy
     golden = json.loads(GOLDEN_LEGACY_KEYS.read_text())
-    got = capture_legacy_keys(tmp_path / 'g')
+    got = {k: _without_gap_seen(v) for k, v in capture_legacy_keys(tmp_path / 'g').items()}
     exact = numpy.__version__ in golden['_env']['numpy'] and pysam.__version__ in golden['_env']['pysam']
     names = [k for k in golden if not k.startswith('_')]
     assert sorted(names) == sorted(got)
