@@ -325,8 +325,8 @@ class GapSurvey:
         if self._multi and self._files.setdefault(ident, file_index) != file_index:
             self.value = None
             return
-        key = (self._signature(path), self.gate.min_fp_quality, self.plain, read.reference_end) + ident \
-            if path else None
+        key = (self._signature(path), self.gate.min_fp_quality, self.plain, read.reference_end,
+               _record_digest(read)) + ident if path else None
         g = _MEASURES.get(key, _UNSEEN) if key else _UNSEEN
         if g is _UNSEEN:
             g = _DIFFERS if self.plain and self._differs(read) else \
@@ -340,6 +340,18 @@ class GapSurvey:
         elif g is not None and g > self.value:
             self.value = int(g)
 
+
+def _record_digest(read) -> bytes:
+    """A digest of all the record's tags: records that share name, flag, position and CIGAR but carry other calls
+    (a merged BAM) are measured on their own (Codex scan-reuse r1 H2)."""
+    import hashlib
+    h = hashlib.blake2b(digest_size=16)
+    for tag, v, kind in read.get_tags(with_value_type=True):
+        h.update(tag.encode())
+        h.update(kind.encode())
+        h.update(v.tobytes() if hasattr(v, 'tobytes') else repr(v).encode())
+        h.update(b'\0')
+    return h.digest()
 
 _MEASURES: Dict[tuple, Any] = {}
 _UNSEEN = object()

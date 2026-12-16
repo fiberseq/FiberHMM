@@ -1906,6 +1906,47 @@ def test_max_terminal_gap_seen_calibration_measures_the_calibration_regions(tmp_
     assert isinstance(gaps.value, int) and m['units']['max_terminal_gap_seen_calibration'] == {'nuc': gaps.value}
 
 
+def test_max_terminal_gap_seen_measures_each_copy_of_a_merged_record(tmp_path):
+    """Codex scan-reuse r1 H2: two records of one BAM with the same name, flag, position and CIGAR but other calls (a
+    merged BAM) are measured each on its own: the unit's value is the larger gap, not the first copy's."""
+    from fiberhmm.scan.reads import GapSurvey, resolve_read_policy as resolve
+    near = {'MA': '1000;nuc.Q:101-147,801-147', 'AQ': [200, 200]}
+    far = {'MA': '1000;nuc.Q:601-147', 'AQ': [200]}
+    path = _bam(tmp_path / 'm.bam', [('same', 0, '1000M', 100, near), ('same', 0, '1000M', 100, far)])
+    with pysam.AlignmentFile(path) as bam:
+        assert [r.get_tag('MA') for r in bam.fetch('chrT', 0, 2000)] == [near['MA'], far['MA']]
+    manifest, _units = _scan_gap_seen(path, tmp_path / 'scan', {})
+    assert manifest['units']['max_terminal_gap_seen']['chrT:0-2000'] == 600
+    gaps = GapSurvey(resolve({})['filters'])
+    gaps.new_dataset(1)
+    with pysam.AlignmentFile(path) as bam:
+        for r in bam.fetch('chrT', 0, 2000):
+            gaps.add(r, 0, path)
+    assert gaps.value == 600
+
+
+def test_max_terminal_gap_seen_is_null_where_nuc_reads_past_the_survey(tmp_path, edge):
+    """Codex scan-reuse r1 H4: nuc reads records through zone_end + max(phase_window_bp, enrich_window_bp); a unit
+    whose reach runs past what it and its planned neighbours surveyed (a BED or region unit) is null. Peaks alone, on
+    the same unit, keeps its int; a genome grid under nuc keeps the values peaks gives it."""
+    from fiberhmm.scan import plan, run_units
+    with pysam.AlignmentFile(edge['first']) as bam:
+        length = bam.get_reference_length('chr1')
+    assert length > 2000 + 1200
+
+    def seen(name, modules, **kw):
+        p = plan({'chr1': length}, unit_bp=2000, stride_bp=2000, **kw)
+        run_units([{'dataset_id': 'x', 'paths': [edge['first']]}], p, modules=modules, out=tmp_path / name,
+                  annotate=False, cores=1)
+        return json.loads((tmp_path / name / 'manifest.json').read_text())['units']['max_terminal_gap_seen']
+
+    region = [('chr1', 0, 2000)]
+    assert isinstance(seen('rp', ['peaks'], regions=region)['chr1:0-2000'], int)
+    assert seen('rn', ['nuc'], regions=region)['chr1:0-2000'] is None
+    grid = seen('gn', ['nuc'], genome=True)                  # neighbours cover the reach; the contig end bounds it
+    assert grid == seen('gp', ['peaks'], genome=True) and any(isinstance(v, int) for v in grid.values())
+
+
 # ------------------------------------------------------------------ the browser_defaults parameters preset
 def test_browser_defaults_preset_by_name(tmp_path, edge):
     """`--parameters browser_defaults` loads the shipped preset (a file of that name wins); an unknown name is a

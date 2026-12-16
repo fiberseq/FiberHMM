@@ -136,6 +136,10 @@ any of these holds:
   calls;
 - two files of one dataset hold the same record (a filtered scan replays each
   file's copy on its own);
+- a module reads records past the span the unit and its planned neighbours
+  surveyed: nuc reads through the zone's end plus the larger of
+  `phase_window_bp` and `enrich_window_bp`, so a BED or region unit without
+  that much planned territory to its right is `null`;
 - the unit was not measured: its survey was supplied by the caller or written
   by an older FiberHMM.
 

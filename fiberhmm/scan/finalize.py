@@ -291,7 +291,7 @@ def finalize(out: Path, manifest: dict, datasets, reference: Mapping[str, int], 
     manifest['status'] = dict(units_total=len(units), units_done=done, units_empty=empty,
                               units_failed=sorted(k for k, v in status.items() if v in ('failed', 'planned')),
                               seams_open=seams_open, seam_components=seam_components, open_ends=open_ends)
-    _record_gap_seen(manifest, units, surveys, datasets, calibrations)
+    _record_gap_seen(manifest, units, surveys, datasets, calibrations, mods, reference)
     if not_carried:
         # records of inputs without a molecular-coordinate declaration whose calls could not be carried into
         # molecular frame: no molecule-wide output (per module)
@@ -651,19 +651,48 @@ def _abort_annotated(handles):
                 pass
 
 
-def _record_gap_seen(manifest: dict, units, surveys, datasets, calibrations) -> None:
+def _read_reach(name: str, settings) -> int:
+    """How far past its zone's end a module reads records (nuc: its longest window); 0 for the others."""
+    if name != 'nuc' or not isinstance(settings, Mapping):
+        return 0
+    try:
+        return max(int(settings.get('phase_window_bp') or 0), int(settings.get('enrich_window_bp') or 0))
+    except (TypeError, ValueError):
+        return 1 << 62
+
+
+def _surveyed(unit, by_id, start: int, end: int) -> bool:
+    """Whether [start, end) lies in the span the unit's survey and its planned neighbours' together fetched."""
+    lo, hi = unit.start, unit.end
+    left, right = by_id.get(unit.left), by_id.get(unit.right)
+    if left is not None and left.chrom == unit.chrom and left.end >= lo:
+        lo = min(lo, left.start)
+    if right is not None and right.chrom == unit.chrom and right.start <= hi:
+        hi = max(hi, right.end)
+    return lo <= start and end <= hi
+
+
+def _record_gap_seen(manifest: dict, units, surveys, datasets, calibrations, mods=(), reference=None) -> None:
     """manifest units.max_terminal_gap_seen (FiberHMM 3.3.2; not part of the scan's key): per unit, the measure of
     its records (``reads.GapSurvey``) folded with its two planned neighbours' (seam reconciliation and the peaks
     stitch read their results); a unit not measured (a survey the caller supplied, or an older FiberHMM's) is None.
     A view whose Max gap is at least a unit's value, at the same Min footprint quality, hides none of the records the
     unit's results depend on and reads them as this scan did. ``units.max_terminal_gap_seen_calibration``: per
-    module whose calibration reads records over its own regions (nuc), the same measure over those records."""
+    module whose calibration reads records over its own regions (nuc), the same measure over those records.
+    A unit some module reads past the span the unit and its planned neighbours surveyed (nuc fetches through
+    zone_end + max(phase_window_bp, enrich_window_bp)) is None (Codex scan-reuse r1 H4)."""
     from .reads import GapSurvey, combine_gaps, gap_floor
     own = {u.unit_id: (surveys[u.unit_id] or {}).get('max_terminal_gap_seen') for u in units}
     planned = set(own)
+    by_id = {u.unit_id: u for u in units}
+    reach = max([_read_reach(name, settings) for name, _m, settings in (mods or ())] + [0])
     seen = {}
     for u in sorted(units, key=lambda x: x.unit_id):
-        seen[u.unit_id] = combine_gaps([own[u.unit_id]] + [own[n] for n in (u.left, u.right) if n in planned])
+        value = combine_gaps([own[u.unit_id]] + [own[n] for n in (u.left, u.right) if n in planned])
+        if value is not None and reach and not _surveyed(
+                u, by_id, u.zone_start, min(u.zone_end + reach, int((reference or {}).get(u.chrom) or 1 << 62))):
+            value = None
+        seen[u.unit_id] = value
     filters = manifest['read_policy']['filters']
     block = dict(manifest['units'])
     block['max_terminal_gap_seen'] = seen
