@@ -166,3 +166,27 @@ def test_scan_cache_keys_carry_the_nuc_implementation():
     src = inspect.getsource(runner.run_scan if hasattr(runner, 'run_scan') else runner)
     assert 'cal_key = I.digest([base, name, cache_version(mod)' in src
     assert '_unit_key(base, name, cache_version(mod)' in src
+
+
+def test_nuc_r3_invalidates_r2_calibration_and_unit_cache(tmp_path):
+    """NucModule.implementation r3 uses distinct scan cache keys from r2 on resume."""
+    from fiberhmm.scan import identity as I
+    from fiberhmm.scan.modules import cache_version
+    from fiberhmm.scan.modules.nuc import NucModule
+    from fiberhmm.scan.runner import _marker_valid, _publish_marker
+
+    assert NucModule.implementation == 'r3'
+
+    class PrevR2:
+        version = NucModule.version
+        implementation = 'r2'
+
+    r2_key = I.digest(['base', 'nuc', cache_version(PrevR2), 'settings', None])
+    r3_key = I.digest(['base', 'nuc', cache_version(NucModule), 'settings', None])
+    assert r2_key != r3_key
+
+    cal_dir = tmp_path / 'cal'
+    cal_dir.mkdir()
+    _publish_marker(cal_dir, r2_key, {})
+    assert _marker_valid(cal_dir, r2_key) is not None
+    assert _marker_valid(cal_dir, r3_key) is None

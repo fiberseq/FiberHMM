@@ -82,6 +82,64 @@ def test_nuc_derived_tf_edge_gate_can_be_disabled():
     ) == calls
 
 
+def test_nuc_derived_tf_edge_gate_ignores_masked_cpg_hits():
+    cpg_ctx = 48  # (48 % 64) // 16 == 3 -> CpG
+    call = TFCall(60, 15, 6.0, 3, 255, 255)
+    obs = np.full(120, 4096, dtype=np.int32)
+    # Closest hits on both sides are CpG hits (at 57 and 77); real non-CpG hits
+    # are at 50 (amb=9) and 84 (amb=9).
+    obs[[57, 77]] = cpg_ctx
+    obs[[50, 84]] = 0
+    mask = np.ones(120, dtype=bool)
+    zero_cpg = np.full(4096, -2.0, dtype=np.float64)
+    zero_cpg[((np.arange(4096) % 64) // 16) == 3] = 0.0
+
+    # Unmasked: uses the CpG hits at 57 and 77 -> ambiguity (2, 2).
+    unmasked = fused_stages.filter_nuc_derived_tf_calls(
+        [call], original_scan_intervals=[], obs=obs, max_edge_ambiguity=12,
+    )
+    assert (unmasked[0].left_ambiguity, unmasked[0].right_ambiguity) == (2, 2)
+
+    # Masked: skips the CpG hits and measures to the non-CpG hits at 50 and 84.
+    masked = fused_stages.filter_nuc_derived_tf_calls(
+        [call], original_scan_intervals=[], obs=obs, max_edge_ambiguity=12,
+        m5c_mask=mask, m5c_llr_hit=zero_cpg, m5c_llr_miss=zero_cpg,
+    )
+    assert (masked[0].left_ambiguity, masked[0].right_ambiguity) == (9, 9)
+
+    # When the only hits within threshold are masked CpG hits, the call is dropped.
+    dropped = fused_stages.filter_nuc_derived_tf_calls(
+        [call], original_scan_intervals=[], obs=obs, max_edge_ambiguity=5,
+        m5c_mask=mask, m5c_llr_hit=zero_cpg, m5c_llr_miss=zero_cpg,
+    )
+    assert dropped == []
+
+    # Unmasked CpG (mask=False) still counts as a bracketing hit.
+    island_mask = mask.copy()
+    island_mask[[57, 77]] = False
+    kept_island = fused_stages.filter_nuc_derived_tf_calls(
+        [call], original_scan_intervals=[], obs=obs, max_edge_ambiguity=5,
+        m5c_mask=island_mask, m5c_llr_hit=zero_cpg, m5c_llr_miss=zero_cpg,
+    )
+    assert len(kept_island) == 1
+    assert (kept_island[0].left_ambiguity, kept_island[0].right_ambiguity) == (2, 2)
+
+    # Calibrated non-zero m5c tables keep the CpG hit active even when masked.
+    calibrated = np.full(4096, -1.0, dtype=np.float64)
+    kept_cal = fused_stages.filter_nuc_derived_tf_calls(
+        [call], original_scan_intervals=[], obs=obs, max_edge_ambiguity=5,
+        m5c_mask=mask, m5c_llr_hit=calibrated, m5c_llr_miss=calibrated,
+    )
+    assert len(kept_cal) == 1
+    assert (kept_cal[0].left_ambiguity, kept_cal[0].right_ambiguity) == (2, 2)
+
+    with pytest.raises(ValueError, match="m5c_mask length"):
+        fused_stages.filter_nuc_derived_tf_calls(
+            [call], original_scan_intervals=[], obs=obs, max_edge_ambiguity=12,
+            m5c_mask=np.ones(len(obs) - 1, dtype=bool),
+        )
+
+
 def test_circular_derived_tf_gate_requires_tiled_hmm_coordinates():
     apply_result = {
         "ns": np.asarray([], dtype=np.int32),
@@ -543,3 +601,209 @@ def test_ddda_driver_threads_nuc_profile_to_finalizer(monkeypatch, circular):
             recall_nucs=True,
             nuc_profile=profile,
         )
+
+
+@pytest.mark.parametrize("circular", [False, True])
+def test_fused_recall_threads_m5c_mask_to_all_nuc_and_tf_stages(monkeypatch, circular):
+    """Wiring test: every stage in linear and circular nuc+TF recall receives m5c_mask."""
+    seen = {}
+    radial = [NucCall(20, 120, 200, 10, 12, dyad=80)]
+    mask = np.arange(100) % 3 == 0
+    expected_mask = np.tile(mask, 3) if circular else mask
+
+    def fake_recall_nucs(*_args, **kwargs):
+        seen["recall_nucs"] = (
+            kwargs.get("m5c_mask"),
+            kwargs.get("m5c_llr_hit"),
+            kwargs.get("m5c_llr_miss"),
+        )
+        return radial, [(140, 20)]
+
+    def fake_finalize(*_args, **kwargs):
+        seen["finalize"] = (
+            kwargs.get("m5c_mask"),
+            kwargs.get("m5c_llr_hit"),
+            kwargs.get("m5c_llr_miss"),
+        )
+        return radial, [(140, 20)]
+
+    def fake_tf(*args, **_kwargs):
+        seen["tf"] = args[11:14]
+        return [TFCall(145, 15, 6.0, 3, 2, 2)]
+
+    def fake_promote(calls, *_args, **kwargs):
+        seen["promote"] = (
+            kwargs.get("m5c_mask"),
+            kwargs.get("m5c_llr_hit"),
+            kwargs.get("m5c_llr_miss"),
+        )
+        return list(calls), []
+
+    def fake_filter(calls, *_args, **kwargs):
+        seen["filter"] = (
+            kwargs.get("m5c_mask"),
+            kwargs.get("m5c_llr_hit"),
+            kwargs.get("m5c_llr_miss"),
+        )
+        return list(calls)
+
+    monkeypatch.setattr(fused_stages, "recall_nucs_in_read", fake_recall_nucs)
+    monkeypatch.setattr(
+        fused_stages, "finalize_baseline_radial_nuc_configuration", fake_finalize,
+    )
+    monkeypatch.setattr(fused_stages, "run_tf_recall_stage", fake_tf)
+    monkeypatch.setattr(fused_stages, "promote_large_tf_calls", fake_promote)
+    monkeypatch.setattr(fused_stages, "filter_nuc_derived_tf_calls", fake_filter)
+
+    encoded_len = 300 if circular else 100
+    apply_result = {
+        "ns": np.asarray([20], dtype=np.int32),
+        "nl": np.asarray([120], dtype=np.int32),
+        "as": np.asarray([140], dtype=np.int32),
+        "al": np.asarray([20], dtype=np.int32),
+        "encoded": np.zeros(encoded_len, dtype=np.int32),
+    }
+    if circular:
+        apply_result.update({
+            "circular": True,
+            "circular_read_length": 100,
+            "tiled_ns": np.asarray([120], dtype=np.int32),
+            "tiled_nl": np.asarray([120], dtype=np.int32),
+            "tiled_as": np.asarray([240], dtype=np.int32),
+            "tiled_al": np.asarray([20], dtype=np.int32),
+        })
+
+    tf_m5c_hit, tf_m5c_miss = object(), object()
+    nuc_m5c_hit, nuc_m5c_miss = object(), object()
+    fused_stages.build_fused_recall_result(
+        {"query_sequence": "A" * 100},
+        apply_result,
+        llr_hit=np.zeros(1),
+        llr_miss=np.zeros(1),
+        min_llr=5.0,
+        min_opps=3,
+        unify_threshold=90,
+        with_scores=False,
+        recall_nucs=True,
+        nuc_profile=object(),
+        derived_tf_max_edge_ambiguity=12,
+        m5c_mask=mask,
+        m5c_llr_hit=tf_m5c_hit,
+        m5c_llr_miss=tf_m5c_miss,
+        nuc_m5c_llr_hit=nuc_m5c_hit,
+        nuc_m5c_llr_miss=nuc_m5c_miss,
+    )
+
+    for stage in ("recall_nucs", "finalize", "tf", "promote", "filter"):
+        assert np.array_equal(seen[stage][0], expected_mask), stage
+    assert seen["recall_nucs"][1:] == (nuc_m5c_hit, nuc_m5c_miss)
+    assert seen["finalize"][1:] == (nuc_m5c_hit, nuc_m5c_miss)
+    assert seen["tf"][1:] == (tf_m5c_hit, tf_m5c_miss)
+    assert seen["promote"][1:] == (tf_m5c_hit, tf_m5c_miss)
+    assert seen["filter"][1:] == (tf_m5c_hit, tf_m5c_miss)
+
+
+@pytest.mark.parametrize("circular", [False, True])
+def test_fused_recall_with_nucs_matches_absent_masked_cpgs(circular):
+    """End-to-end fused recall (linear & circular) treats masked CpGs as absent."""
+    from fiberhmm.core.model_io import load_model_with_metadata
+    from fiberhmm.inference.nuc_recaller import (
+        attach_nuc_profile_emissions,
+        load_nuc_profile,
+    )
+    from fiberhmm.inference.tf_recaller import (
+        UNMETH_OFFSET,
+        build_conditional_hit_tables,
+        build_llr_tables,
+        build_m5c_llr_tables,
+    )
+    from fiberhmm.models import _bundled_model_path, get_model_path
+
+    model, _, _ = load_model_with_metadata(get_model_path("ddda", tool="recall"))
+    hit, miss = build_llr_tables(model)
+    m5c_hit, m5c_miss = build_m5c_llr_tables(model)
+    prot, acc = build_conditional_hit_tables(model)
+    profile = attach_nuc_profile_emissions(
+        load_nuc_profile(_bundled_model_path("ddda_nuc_profile.json")),
+        prot,
+        acc,
+    )
+
+    length = 580
+    cpg_ctx = 48
+    nontarget = 8193
+    base = np.full(length, nontarget, dtype=np.int32)
+    for pos in range(20, 560, 5):
+        base[pos] = UNMETH_OFFSET
+    for pos in range(230, 330, 10):
+        base[pos] = 0
+    mask = np.ones(length, dtype=bool)
+    mask[40:100] = False  # unmethylated island: CpGs here stay informative
+
+    obs_hits = base.copy()
+    obs_misses = base.copy()
+    obs_absent = base.copy()
+    for pos in list(range(140, 260, 4)) + list(range(300, 420, 4)):
+        obs_hits[pos] = cpg_ctx
+        obs_misses[pos] = UNMETH_OFFSET + cpg_ctx
+        obs_absent[pos] = nontarget
+
+    def run(obs_1x, use_mask):
+        encoded = np.tile(obs_1x, 3) if circular else obs_1x
+        apply_result = {
+            "ns": np.asarray([0], dtype=np.int32),
+            "nl": np.asarray([length], dtype=np.int32),
+            "as": np.asarray([], dtype=np.int32),
+            "al": np.asarray([], dtype=np.int32),
+            "encoded": encoded,
+        }
+        if circular:
+            apply_result.update({
+                "circular": True,
+                "circular_read_length": length,
+                "tiled_ns": np.asarray([0], dtype=np.int32),
+                "tiled_nl": np.asarray([3 * length], dtype=np.int32),
+                "tiled_as": np.asarray([], dtype=np.int32),
+                "tiled_al": np.asarray([], dtype=np.int32),
+            })
+        return fused_stages.build_fused_recall_result(
+            {"query_sequence": "A" * length},
+            apply_result,
+            hit,
+            miss,
+            min_llr=5.0,
+            min_opps=3,
+            unify_threshold=90,
+            with_scores=False,
+            recall_nucs=True,
+            split_min_llr=4.0,
+            split_min_opps=3,
+            nuc_min_size=85,
+            msp_min_size=0,
+            nuc_profile=profile,
+            derived_tf_max_edge_ambiguity=12,
+            m5c_mask=(mask if use_mask else None),
+            m5c_llr_hit=(m5c_hit if use_mask else None),
+            m5c_llr_miss=(m5c_miss if use_mask else None),
+            nuc_llr_hit=hit,
+            nuc_llr_miss=miss,
+            nuc_m5c_llr_hit=(m5c_hit if use_mask else None),
+            nuc_m5c_llr_miss=(m5c_miss if use_mask else None),
+        )
+
+    # Without m5c_mask, the toggled CpGs genuinely change the fused output.
+    res_unmasked_hits = run(obs_hits, use_mask=False)
+    res_unmasked_misses = run(obs_misses, use_mask=False)
+    assert (
+        res_unmasked_hits["ns"].tolist() != res_unmasked_misses["ns"].tolist()
+        or res_unmasked_hits["nl"].tolist() != res_unmasked_misses["nl"].tolist()
+    )
+
+    # With m5c_mask, masked CpG hits and misses both match absent CpGs bit-for-bit.
+    expected = run(obs_absent, use_mask=False)
+    for variant in (obs_hits, obs_misses):
+        got = run(variant, use_mask=True)
+        for key in ("ns", "nl", "as", "al"):
+            assert got[key].tolist() == expected[key].tolist(), key
+        for key in ("nq_for_kept_nucs", "nuc_el_for_kept", "nuc_er_for_kept", "tf_calls"):
+            assert got[key] == expected[key], key

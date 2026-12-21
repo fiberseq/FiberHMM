@@ -1512,9 +1512,8 @@ GOLDEN_LEGACY_KEYS = Path(__file__).parent / 'data' / 'scan_legacy_keys_golden_3
 
 def test_pre_331_keys_equal_331(tmp_path):
     """The read-policy keys FiberHMM had before 3.3.1's filters (min_mapq, duplicates, secondary, supplementary,
-    chimeras), alone and together, give what 3.3.1 gave: scan keys and read policy exactly (no read-rules
-    revision), manifests, calibration records, tables and annotated BAMs (tests/golden331.capture_legacy_keys, the
-    golden written with 3.3.1's code at 56eb567c). Only the 3.3.1-or-later filter keys change scan IDs."""
+    chimeras), alone and together, keep 3.3.1's scan keys and read policy (no read-rules revision), Hia5 outputs,
+    and updated DddA nuc-calibration outputs. Only 3.3.1+ filter keys change scan IDs."""
     from golden331 import capture_legacy_keys
     from test_scan_read_filters import _located, _same_value, _without_digests, _without_gap_seen
     import numpy

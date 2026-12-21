@@ -66,9 +66,80 @@ class NucCall:
     phase_resolved_right: bool = False
 
 
+_CPG_CONTEXT_MASK = ((np.arange(N_CTX) % 64) // 16) == 3
+
+
+def _validate_radial_m5c_tables(m5c_mask, m5c_llr_hit, m5c_llr_miss):
+    """Radial recall neutralizes masked CpGs; reject partial or calibrated tables."""
+    if m5c_mask is None:
+        return
+    if (m5c_llr_hit is None) != (m5c_llr_miss is None):
+        raise ValueError(
+            "m5c_mask requires both m5c_llr_hit and m5c_llr_miss tables"
+        )
+    if m5c_llr_hit is not None:
+        m_hit = np.asarray(m5c_llr_hit, dtype=np.float64)
+        m_miss = np.asarray(m5c_llr_miss, dtype=np.float64)
+        if m_hit.shape != (N_CTX,) or m_miss.shape != (N_CTX,):
+            raise ValueError(
+                f"m5c LLR tables must have shape ({N_CTX},)"
+            )
+        if np.any(m_hit[_CPG_CONTEXT_MASK] != 0.0) or np.any(
+            m_miss[_CPG_CONTEXT_MASK] != 0.0
+        ):
+            raise ValueError(
+                "radial nucleosome recall only supports neutral masked-CpG "
+                "tables; calibrated methylated-CpG probabilities are "
+                "unsupported in radial mode"
+            )
+
+
+def _masked_cpg_at_positions(observations, positions, m5c_mask):
+    """Boolean mask (length len(positions)) of masked CpG observations."""
+    obs_arr = np.asarray(observations)
+    mask_arr = np.asarray(m5c_mask, dtype=bool)
+    if len(mask_arr) != len(obs_arr):
+        raise ValueError("m5c_mask length must match obs")
+    pos_codes = obs_arr[positions]
+    pos_hits = (pos_codes >= 0) & (pos_codes < N_CTX)
+    pos_misses = (
+        (pos_codes >= UNMETH_OFFSET)
+        & (pos_codes < UNMETH_OFFSET + N_CTX)
+    )
+    pos_ctx = np.zeros(len(pos_codes), dtype=np.int64)
+    pos_ctx[pos_hits] = pos_codes[pos_hits]
+    pos_ctx[pos_misses] = pos_codes[pos_misses] - UNMETH_OFFSET
+    return (
+        (pos_hits | pos_misses)
+        & mask_arr[positions]
+        & ((pos_ctx % 64) // 16 == 3)
+    )
+
+
+def _resolve_m5c_llr_tables(llr_hit, llr_miss, m5c_mask, m5c_llr_hit, m5c_llr_miss):
+    """Return (m5c_llr_hit, m5c_llr_miss) for masked Kadane passes, or (None, None)."""
+    if m5c_mask is None:
+        return None, None
+    if (m5c_llr_hit is None) != (m5c_llr_miss is None):
+        raise ValueError(
+            "m5c_mask requires both m5c_llr_hit and m5c_llr_miss tables"
+        )
+    if m5c_llr_hit is not None:
+        return (
+            np.asarray(m5c_llr_hit, dtype=np.float64),
+            np.asarray(m5c_llr_miss, dtype=np.float64),
+        )
+    m_hit = np.array(llr_hit, dtype=np.float64, copy=True)
+    m_miss = np.array(llr_miss, dtype=np.float64, copy=True)
+    m_hit[_CPG_CONTEXT_MASK] = 0.0
+    m_miss[_CPG_CONTEXT_MASK] = 0.0
+    return m_hit, m_miss
+
+
 def _refine_fragment(obs, a, b, llr_hit, llr_miss,
                      nuc_min_size, edge_min_llr, edge_min_opps,
-                     preserve_fragment=False):
+                     preserve_fragment=False,
+                     m5c_mask=None, m5c_llr_hit=None, m5c_llr_miss=None):
     """Edge-refine one protected fragment into a NucCall (or demote it).
 
     Returns ``(nuc_or_None, access_intervals)``. A fragment shorter than
@@ -81,8 +152,13 @@ def _refine_fragment(obs, a, b, llr_hit, llr_miss,
     if b - a < nuc_min_size:
         access.append((a, b - a))
         return None, access
-    prot = call_tfs_in_interval(obs, a, b, llr_hit, llr_miss,
-                                edge_min_llr, edge_min_opps)
+    m5c_hit, m5c_miss = _resolve_m5c_llr_tables(
+        llr_hit, llr_miss, m5c_mask, m5c_llr_hit, m5c_llr_miss,
+    )
+    prot = call_tfs_in_interval(
+        obs, a, b, llr_hit, llr_miss, edge_min_llr, edge_min_opps,
+        m5c_mask=m5c_mask, m5c_llr_hit=m5c_hit, m5c_llr_miss=m5c_miss,
+    )
     if not prot:
         # signal-desert fragment: keep raw extent, unknown quality/edges
         return NucCall(a, b - a, nq=0, el=0, er=0), access
@@ -178,7 +254,8 @@ def _select_nucleosome_separating_cuts(
 
 def _phase_subfragments(obs, a, b, nhit, nmiss, nrl,
                         phase_min_llr, phase_min_opps, phase_window,
-                        min_fragment_size=0):
+                        min_fragment_size=0,
+                        m5c_mask=None, m5c_llr_hit=None, m5c_llr_miss=None):
     """Evidence-gated periodicity split of a long protected fragment.
 
     A fragment of length L >= 1.5*nrl is assumed to hold ``n = round(L/nrl)``
@@ -194,6 +271,9 @@ def _phase_subfragments(obs, a, b, nhit, nmiss, nrl,
     n = int(round(L / float(nrl)))
     if n < 2:
         return [(a, b)], []
+    m5c_hit, m5c_miss = _resolve_m5c_llr_tables(
+        nhit, nmiss, m5c_mask, m5c_llr_hit, m5c_llr_miss,
+    )
     spacing = L / float(n)
     cut_calls = []
     for i in range(1, n):
@@ -202,8 +282,10 @@ def _phase_subfragments(obs, a, b, nhit, nmiss, nrl,
         hi = min(b, pred + phase_window)
         if hi - lo < 2:
             continue
-        found = call_tfs_in_interval(obs, lo, hi, nhit, nmiss,
-                                     phase_min_llr, phase_min_opps)
+        found = call_tfs_in_interval(
+            obs, lo, hi, nhit, nmiss, phase_min_llr, phase_min_opps,
+            m5c_mask=m5c_mask, m5c_llr_hit=m5c_hit, m5c_llr_miss=m5c_miss,
+        )
         if found:
             best = max(found, key=lambda c: c.llr)
             cut_calls.append(best)
@@ -319,11 +401,21 @@ def attach_nuc_profile_emissions(
     )
 
 
-def _obs_opp_deam(obs: np.ndarray):
+def _obs_opp_deam(obs: np.ndarray, m5c_mask=None):
     """Opportunity (target) and deaminated (accessible 'hit') masks from obs."""
     obs = np.asarray(obs)
     hit = (obs >= 0) & (obs < N_CTX)
     miss = (obs >= UNMETH_OFFSET) & (obs < UNMETH_OFFSET + N_CTX)
+    if m5c_mask is not None:
+        methylated = np.asarray(m5c_mask, dtype=bool)
+        if len(methylated) != len(obs):
+            raise ValueError("m5c_mask length must match obs")
+        contexts = np.zeros(len(obs), dtype=np.int64)
+        contexts[hit] = obs[hit]
+        contexts[miss] = obs[miss] - UNMETH_OFFSET
+        masked_cpg = methylated & ((contexts % 64) // 16 == 3)
+        hit = hit & ~masked_cpg
+        miss = miss & ~masked_cpg
     return (hit | miss), hit
 
 
@@ -434,7 +526,11 @@ def _rotational_wrapped_llr_matrix(
     contexts[hits] = codes[hits]
     contexts[misses] = codes[misses] - UNMETH_OFFSET
     if m5c_mask is not None:
-        methylated = np.asarray(m5c_mask, dtype=bool)[pos]
+        _validate_radial_m5c_tables(m5c_mask, m5c_llr_hit, m5c_llr_miss)
+        mask_arr = np.asarray(m5c_mask, dtype=bool)
+        if len(mask_arr) != len(obs):
+            raise ValueError("m5c_mask length must match obs")
+        methylated = mask_arr[pos]
         masked_cpg = methylated & ((contexts % 64) // 16 == 3)
         hits &= ~masked_cpg
         misses &= ~masked_cpg
@@ -592,6 +688,9 @@ def _rotational_edge_posterior(
     llr_miss,
     phase_condition_sum=None,
     phase_core_radius=0,
+    m5c_mask=None,
+    m5c_llr_hit=None,
+    m5c_llr_miss=None,
 ):
     """Infer one particle edge with a single phase-marginal posterior.
 
@@ -640,6 +739,9 @@ def _rotational_edge_posterior(
         profile,
         llr_hit,
         llr_miss,
+        m5c_mask=m5c_mask,
+        m5c_llr_hit=m5c_llr_hit,
+        m5c_llr_miss=m5c_llr_miss,
     )
     if rotational is None:
         return None
@@ -874,6 +976,10 @@ def _find_density_edge(
     transition_window=31,
     transition_min_opps=5,
     transition_min_rate=0.45,
+    m5c_mask=None,
+    m5c_llr_hit=None,
+    m5c_llr_miss=None,
+    _opp_premasked=False,
 ):
     """Resolve one DddA particle edge from molecule-local phase evidence.
 
@@ -905,6 +1011,9 @@ def _find_density_edge(
         llr_miss,
         phase_condition_sum=phase_condition_sum,
         phase_core_radius=phase_core_radius,
+        m5c_mask=m5c_mask,
+        m5c_llr_hit=m5c_llr_hit,
+        m5c_llr_miss=m5c_llr_miss,
     )
     if posterior_edge is not None:
         return posterior_edge
@@ -914,6 +1023,8 @@ def _find_density_edge(
         opportunity is not None
         and deaminated is not None
         and observations is not None
+        and llr_hit is not None
+        and llr_miss is not None
     ):
         opp = np.asarray(opportunity, dtype=bool)
         hit = np.asarray(deaminated, dtype=bool)
@@ -926,6 +1037,12 @@ def _find_density_edge(
             positions = int(c) + int(direction) * distances
             informative = opp[positions]
             observed = hit[positions] & informative
+            if m5c_mask is not None and not _opp_premasked:
+                masked_cpg = _masked_cpg_at_positions(
+                    observations, positions, m5c_mask,
+                )
+                informative = informative & ~masked_cpg
+                observed = observed & ~masked_cpg
             rotational = _rotational_wrapped_llr_matrix(
                 observations,
                 positions,
@@ -933,6 +1050,9 @@ def _find_density_edge(
                 profile,
                 llr_hit,
                 llr_miss,
+                m5c_mask=m5c_mask,
+                m5c_llr_hit=m5c_llr_hit,
+                m5c_llr_miss=m5c_llr_miss,
             )
             if rotational is not None:
                 phase_evaluated = True
@@ -1037,10 +1157,12 @@ def _find_density_edge(
                     local_accessible_bf = 0.0
                     local_hits = (
                         (local_codes >= 0) & (local_codes < N_CTX)
+                        & local_informative
                     )
                     local_misses = (
                         (local_codes >= UNMETH_OFFSET)
                         & (local_codes < UNMETH_OFFSET + N_CTX)
+                        & local_informative
                     )
                     if np.any(local_hits):
                         local_accessible_bf -= float(np.sum(
@@ -1167,6 +1289,12 @@ def _find_density_edge(
             positions = int(c) + int(direction) * distances
             informative = opp[positions]
             observed = hit[positions] & informative
+            if m5c_mask is not None and observations is not None and not _opp_premasked:
+                masked_cpg = _masked_cpg_at_positions(
+                    observations, positions, m5c_mask,
+                )
+                informative = informative & ~masked_cpg
+                observed = observed & ~masked_cpg
             radial = np.clip(
                 np.nan_to_num(
                     np.asarray(profile.radial, dtype=np.float64), nan=0.05,
@@ -1349,6 +1477,8 @@ def _radial_split_footprint(
     sr, s, e, profile, nuc_min_size, llr_full, opportunity=None,
     deaminated=None, observations=None, llr_hit=None, llr_miss=None,
     search_start=None, search_end=None,
+    m5c_mask=None, m5c_llr_hit=None, m5c_llr_miss=None,
+    _opp_premasked=False,
 ):
     """Place dyads in protected footprint [s,e) and return (NucCalls, access)."""
     half = profile.half
@@ -1411,6 +1541,9 @@ def _radial_split_footprint(
                 profile,
                 llr_hit,
                 llr_miss,
+                m5c_mask=m5c_mask,
+                m5c_llr_hit=m5c_llr_hit,
+                m5c_llr_miss=m5c_llr_miss,
             )
             if core_rotational is not None:
                 core_llr, _core_weights = core_rotational
@@ -1429,6 +1562,10 @@ def _radial_split_footprint(
             llr_miss=llr_miss,
             phase_condition_sum=phase_condition_sum,
             phase_core_radius=phase_core_radius,
+            m5c_mask=m5c_mask,
+            m5c_llr_hit=m5c_llr_hit,
+            m5c_llr_miss=m5c_llr_miss,
+            _opp_premasked=_opp_premasked,
         )
         eR, ambR = _find_density_edge(
             sr,
@@ -1444,6 +1581,10 @@ def _radial_split_footprint(
             llr_miss=llr_miss,
             phase_condition_sum=phase_condition_sum,
             phase_core_radius=phase_core_radius,
+            m5c_mask=m5c_mask,
+            m5c_llr_hit=m5c_llr_hit,
+            m5c_llr_miss=m5c_llr_miss,
+            _opp_premasked=_opp_premasked,
         )
         if eR - eL < nuc_min_size:
             continue                       # sub-floor -> stays accessible
@@ -1480,10 +1621,16 @@ def _radial_split_footprint(
 def radial_split_in_read(
     obs, ns, nl, read_length, profile, nuc_min_size,
     llr_hit=None, llr_miss=None,
+    *,
+    m5c_mask=None,
+    m5c_llr_hit=None,
+    m5c_llr_miss=None,
 ):
     """DddA nucleosome recall: match-filter each HMM footprint into nucleosomes
     + accessible residue. Same return contract as ``recall_nucs_in_read``."""
-    opp, deam = _obs_opp_deam(obs)
+    _validate_radial_m5c_tables(m5c_mask, m5c_llr_hit, m5c_llr_miss)
+    mask_arr = np.asarray(m5c_mask, dtype=bool) if m5c_mask is not None else None
+    opp, deam = _obs_opp_deam(obs, m5c_mask=mask_arr)
     sr = _smoothed_deam_rate(opp, deam)
     w1, w0 = _profile_weights(profile)
     llr_full = _dyad_llr_full(opp, deam, w1, w0)   # once per read (vectorized)
@@ -1517,6 +1664,7 @@ def radial_split_in_read(
             opportunity=opp, deaminated=deam, observations=obs,
             llr_hit=llr_hit, llr_miss=llr_miss,
             search_start=search_start, search_end=search_end,
+            m5c_mask=mask_arr, _opp_premasked=True,
         )
         nucs.extend(fn)
         access.extend(fa)
@@ -1564,12 +1712,23 @@ def _accessible_configuration_evidence(
     observations = np.asarray(obs)
     hit_table = np.asarray(llr_hit)
     miss_table = np.asarray(llr_miss)
-    use_m5c = (
-        m5c_mask is not None
-        and m5c_llr_hit is not None
-        and m5c_llr_miss is not None
-    )
+    use_m5c = m5c_mask is not None
     methylated = np.asarray(m5c_mask, dtype=bool) if use_m5c else None
+    if use_m5c:
+        if len(methylated) != len(observations):
+            raise ValueError("m5c_mask length must match obs")
+        if (m5c_llr_hit is None) != (m5c_llr_miss is None):
+            raise ValueError(
+                "m5c_mask requires both m5c_llr_hit and m5c_llr_miss tables"
+            )
+    m5c_hit_table = (
+        np.asarray(m5c_llr_hit)
+        if use_m5c and m5c_llr_hit is not None else None
+    )
+    m5c_miss_table = (
+        np.asarray(m5c_llr_miss)
+        if use_m5c and m5c_llr_miss is not None else None
+    )
     opportunities = 0
     log_bf = 0.0
     for start, end in intervals:
@@ -1580,6 +1739,12 @@ def _accessible_configuration_evidence(
             if 0 <= code < N_CTX:
                 if (use_m5c and methylated[position]
                         and ((code % 64) // 16 == 3)):
+                    if (m5c_hit_table is None
+                            or (m5c_hit_table[code] == 0.0
+                                and m5c_miss_table[code] == 0.0)):
+                        continue
+                    log_bf -= float(m5c_hit_table[code])
+                    opportunities += 1
                     continue
                 log_bf -= float(hit_table[code])
                 opportunities += 1
@@ -1587,6 +1752,12 @@ def _accessible_configuration_evidence(
                 context = code - UNMETH_OFFSET
                 if (use_m5c and methylated[position]
                         and ((context % 64) // 16 == 3)):
+                    if (m5c_hit_table is None
+                            or (m5c_hit_table[context] == 0.0
+                                and m5c_miss_table[context] == 0.0)):
+                        continue
+                    log_bf -= float(m5c_miss_table[context])
+                    opportunities += 1
                     continue
                 log_bf -= float(miss_table[context])
                 opportunities += 1
@@ -1635,11 +1806,16 @@ def _radial_extension_evidence(
         (codes >= UNMETH_OFFSET)
         & (codes < UNMETH_OFFSET + N_CTX)
     )
+    mask_arr = None
     if m5c_mask is not None:
+        mask_arr = np.asarray(m5c_mask, dtype=bool)
+        if len(mask_arr) != len(observations):
+            raise ValueError("m5c_mask length must match obs")
+        _validate_radial_m5c_tables(mask_arr, m5c_llr_hit, m5c_llr_miss)
         contexts = np.zeros(len(codes), dtype=np.int64)
         contexts[hit] = codes[hit]
         contexts[miss] = codes[miss] - UNMETH_OFFSET
-        methylated = np.asarray(m5c_mask, dtype=bool)[positions]
+        methylated = mask_arr[positions]
         masked_cpg = methylated & ((contexts % 64) // 16 == 3)
         hit &= ~masked_cpg
         miss &= ~masked_cpg
@@ -1656,9 +1832,7 @@ def _radial_extension_evidence(
         profile,
         llr_hit,
         llr_miss,
-        m5c_mask=m5c_mask,
-        m5c_llr_hit=m5c_llr_hit,
-        m5c_llr_miss=m5c_llr_miss,
+        m5c_mask=mask_arr,
     )
     if rotational is not None:
         wrapped_llr, latent_log_weights = rotational
@@ -1689,9 +1863,7 @@ def _radial_extension_evidence(
                 profile,
                 llr_hit,
                 llr_miss,
-                m5c_mask=m5c_mask,
-                m5c_llr_hit=m5c_llr_hit,
-                m5c_llr_miss=m5c_llr_miss,
+                m5c_mask=mask_arr,
             )
         else:
             condition_rotational = None
@@ -1747,22 +1919,26 @@ def _radial_extension_evidence(
             occupied[call_start - lo:call_end - lo] = True
 
     tf_llr = 0.0
-    use_m5c = (
-        m5c_mask is not None
+    use_m5c_tables = (
+        mask_arr is not None
         and m5c_llr_hit is not None
         and m5c_llr_miss is not None
     )
-    methylated = np.asarray(m5c_mask, dtype=bool) if use_m5c else None
     for index in np.flatnonzero(informative & occupied):
         code = int(codes[index])
         absolute = lo + int(index)
-        use_methylated = bool(use_m5c and methylated[absolute])
+        context = code if code < N_CTX else code - UNMETH_OFFSET
+        use_methylated = bool(
+            use_m5c_tables
+            and mask_arr[absolute]
+            and ((context % 64) // 16 == 3)
+        )
         if code < N_CTX:
             table = m5c_llr_hit if use_methylated else llr_hit
             tf_llr += float(table[code])
         else:
             table = m5c_llr_miss if use_methylated else llr_miss
-            tf_llr += float(table[code - UNMETH_OFFSET])
+            tf_llr += float(table[context])
 
     return (
         opportunities,
@@ -2010,6 +2186,17 @@ def validate_radial_access_in_read(
     supported accessible intervals.  Unsupported residue remains explicitly
     edge-ambiguous rather than being assigned to either neighboring particle.
     """
+    if m5c_mask is not None:
+        m5c_mask = np.asarray(m5c_mask, dtype=bool)
+        if len(m5c_mask) != len(obs):
+            raise ValueError("m5c_mask length must match obs")
+        if nuc_profile is not None:
+            _validate_radial_m5c_tables(m5c_mask, m5c_llr_hit, m5c_llr_miss)
+        elif (m5c_llr_hit is None) != (m5c_llr_miss is None):
+            raise ValueError(
+                "m5c_mask requires both m5c_llr_hit and m5c_llr_miss tables"
+            )
+
     nucs = [
         NucCall(int(call.start), int(call.length), int(call.nq),
                 int(call.el), int(call.er),
@@ -2550,6 +2737,9 @@ def recall_nucs_in_read(
     phase_window: int = 35,
     nuc_profile: NucProfile | None = None,
     recall_policy: str = "conservative",
+    m5c_mask=None,
+    m5c_llr_hit=None,
+    m5c_llr_miss=None,
 ) -> Tuple[List[NucCall], List[Interval]]:
     """Split + edge-refine the footprints (``ns``/``nl``) of one read.
 
@@ -2594,10 +2784,18 @@ def recall_nucs_in_read(
             nuc_min_size,
             llr_hit,
             llr_miss,
+            m5c_mask=m5c_mask,
+            m5c_llr_hit=m5c_llr_hit,
+            m5c_llr_miss=m5c_llr_miss,
         )
     topology_policy = recall_policy == "topology"
     nhit = -llr_hit
     nmiss = -llr_miss
+    m5c_hit, m5c_miss = _resolve_m5c_llr_tables(
+        llr_hit, llr_miss, m5c_mask, m5c_llr_hit, m5c_llr_miss,
+    )
+    nm5c_hit = -m5c_hit if m5c_hit is not None else None
+    nm5c_miss = -m5c_miss if m5c_miss is not None else None
     nucs: List[NucCall] = []
     access: List[Interval] = []
 
@@ -2611,8 +2809,10 @@ def recall_nucs_in_read(
             continue
 
         # --- SPLIT: accessible runs inside the footprint are cuts ---
-        cuts = call_tfs_in_interval(obs, s, e, nhit, nmiss,
-                                    split_min_llr, split_min_opps)
+        cuts = call_tfs_in_interval(
+            obs, s, e, nhit, nmiss, split_min_llr, split_min_opps,
+            m5c_mask=m5c_mask, m5c_llr_hit=nm5c_hit, m5c_llr_miss=nm5c_miss,
+        )
         cuts = sorted(cuts, key=lambda c: c.start)
         if topology_policy:
             cuts = _select_nucleosome_separating_cuts(
@@ -2640,7 +2840,10 @@ def recall_nucs_in_read(
                     phase_min_llr, phase_min_opps, phase_window,
                     min_fragment_size=(
                         nuc_min_size if topology_policy else 0
-                    ))
+                    ),
+                    m5c_mask=m5c_mask,
+                    m5c_llr_hit=nm5c_hit,
+                    m5c_llr_miss=nm5c_miss)
                 access.extend(phase_cuts)
             else:
                 subs = [(a, b)]
@@ -2649,7 +2852,10 @@ def recall_nucs_in_read(
                 nuc, acc = _refine_fragment(
                     obs, sa, sb, llr_hit, llr_miss,
                     nuc_min_size, edge_min_llr, edge_min_opps,
-                    preserve_fragment=topology_policy)
+                    preserve_fragment=topology_policy,
+                    m5c_mask=m5c_mask,
+                    m5c_llr_hit=m5c_hit,
+                    m5c_llr_miss=m5c_miss)
                 if nuc is not None:
                     nucs.append(nuc)
                 access.extend(acc)
@@ -2856,7 +3062,8 @@ def drop_short_nucs_overlapping_promoted(nuc_calls, promoted, unify_threshold):
 
 def promote_large_tf_calls(tf_calls, obs, llr_hit, llr_miss, threshold,
                            nuc_min_size, edge_min_llr=2.0, edge_min_opps=2,
-                           preserve_fragment=False):
+                           preserve_fragment=False,
+                           m5c_mask=None, m5c_llr_hit=None, m5c_llr_miss=None):
     """Promote nucleosome-sized TF calls (length >= ``threshold``) to NucCalls.
 
     The TF recaller emits ANY protected run inside an MSP as ``tf+`` with no size
@@ -2865,6 +3072,9 @@ def promote_large_tf_calls(tf_calls, obs, llr_hit, llr_miss, threshold,
     default -- relabel it, computing proper conservative edges via the same
     protected-Kadane edge pass. Returns ``(remaining_tf_calls, promoted_nucs)``.
     """
+    m5c_hit, m5c_miss = _resolve_m5c_llr_tables(
+        llr_hit, llr_miss, m5c_mask, m5c_llr_hit, m5c_llr_miss,
+    )
     remaining = []
     promoted: List[NucCall] = []
     for c in tf_calls:
@@ -2872,7 +3082,10 @@ def promote_large_tf_calls(tf_calls, obs, llr_hit, llr_miss, threshold,
             nuc, _ = _refine_fragment(obs, c.start, c.start + c.length,
                                       llr_hit, llr_miss, nuc_min_size,
                                       edge_min_llr, edge_min_opps,
-                                      preserve_fragment=preserve_fragment)
+                                      preserve_fragment=preserve_fragment,
+                                      m5c_mask=m5c_mask,
+                                      m5c_llr_hit=m5c_hit,
+                                      m5c_llr_miss=m5c_miss)
             if nuc is not None:
                 promoted.append(nuc)
                 continue

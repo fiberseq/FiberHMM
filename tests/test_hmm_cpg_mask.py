@@ -479,3 +479,142 @@ def test_posteriors_api_honours_min_mapq(tmp_path):
     assert stats['filtered'] == 1
     assert extract_posteriors_from_read(read, model, 'daf', k, EDGE_TRIM,
                                         prob_threshold=128) is not None
+
+
+def test_fused_call_and_apply_then_recall_nucs_agree_and_ignore_masked_cpgs(monkeypatch, tmp_path):
+    """Fused fiberhmm-call and non-fused apply/hmm-only + recall-nucs must agree
+    bit-for-bit and be invariant to CpG state outside ddda_ucg islands."""
+    import sys
+
+    import pysam
+
+    from fiberhmm.cli import call as call_cli
+    from fiberhmm.cli import recall_tfs as recall_cli
+    from fiberhmm.core.bam_reader import configure_daf_run_mask
+
+    # Isolate module-level worker state so in-process single-threaded runs keep
+    # recall_nucs configuration scoped to this test.
+    monkeypatch.setattr(recall_cli, '_WORKER', {})
+
+    # Build 600-bp + strand (C->T) DddA reads with CpGs both inside the ddda_ucg
+    # island [30, 120) and outside it [160, 520).
+    rng = np.random.default_rng(42)
+    bases = list(rng.choice(list('AT'), size=600))
+    # Lay down non-CpG C's (followed by A) as protected/linker backbone.
+    for pos in range(15, 585, 6):
+        bases[pos] = 'C'
+        bases[pos + 1] = 'A'
+    # Linker hits at ends and middle so HMM finds footprints + linkers.
+    for pos in list(range(15, 45, 6)) + list(range(270, 325, 6)) + list(range(545, 585, 6)):
+        bases[pos] = 'Y'
+    # CpG sites inside the unmethylated island [30, 120).
+    island_cpg_positions = list(range(49, 118, 6))
+    for pos in island_cpg_positions:
+        bases[pos] = 'C'
+        bases[pos + 1] = 'G'
+    # Dense CpG sites outside the ddda_ucg island across [160, 520).
+    cpg_positions = list(range(163, 520, 6))
+    for pos in cpg_positions:
+        bases[pos] = 'C'
+        bases[pos + 1] = 'G'
+
+    seq_a = list(bases)
+    seq_b = list(bases)
+    for pos in cpg_positions:
+        seq_b[pos] = 'Y'  # toggle ONLY masked CpGs from miss (C) to hit (Y)
+    seq_c = list(bases)
+    for pos in island_cpg_positions:
+        seq_c[pos] = 'Y'  # toggle ONLY unmasked island CpGs from miss to hit
+
+    header = pysam.AlignmentHeader.from_dict(
+        {'HD': {'VN': '1.6'}, 'SQ': [{'SN': 'chr1', 'LN': 10_000}]})
+
+    def write_bam(path, seq_chars):
+        read = pysam.AlignedSegment(header)
+        read.query_name = 'r_cpg'
+        read.flag = 0
+        read.reference_id = 0
+        read.reference_start = 100
+        read.mapping_quality = 60
+        read.query_sequence = ''.join(seq_chars)
+        read.cigarstring = f'{len(seq_chars)}M'
+        read.query_qualities = pysam.qualitystring_to_array('I' * len(seq_chars))
+        read.set_tag('MA', f'{len(seq_chars)};ddda_ucg.:31-90', value_type='Z')
+        with pysam.AlignmentFile(str(path), 'wb', header=header) as out:
+            out.write(read)
+        pysam.index(str(path))
+
+    in_a = tmp_path / 'a.bam'
+    in_b = tmp_path / 'b.bam'
+    in_c = tmp_path / 'c.bam'
+    write_bam(in_a, seq_a)
+    write_bam(in_b, seq_b)
+    write_bam(in_c, seq_c)
+
+    def run_call(in_bam, out_bam, *extra):
+        monkeypatch.setattr(
+            sys, 'argv',
+            ['fiberhmm-call', '-i', str(in_bam), '-o', str(out_bam),
+             '--enzyme', 'ddda', '--seq', 'pacbio', '--no-qc',
+             '--min-read-length', '0',
+             '--no-dedup', '--no-daf-call-snps', '--daf-insert-consensus', 'off',
+             '-c', '1', '--io-threads', '1', *extra],
+        )
+        call_cli.main()
+
+    def run_recall_nucs(in_bam, out_bam):
+        monkeypatch.setattr(
+            sys, 'argv',
+            ['fiberhmm-recall-nucs', '-i', str(in_bam), '-o', str(out_bam),
+             '--enzyme', 'ddda', '--seq', 'pacbio', '-c', '1', '--io-threads', '1'],
+        )
+        recall_cli.main_recall_nucs()
+
+    def call_signature(bam_path):
+        with pysam.AlignmentFile(str(bam_path), 'rb') as f:
+            r = next(f.fetch(until_eof=True))
+            return (
+                r.get_tag('MA') if r.has_tag('MA') else None,
+                list(r.get_tag('AQ')) if r.has_tag('AQ') else None,
+            )
+
+    try:
+        # 1) Control: with --no-use-m5c, toggling masked CpGs MUST change calls.
+        nomask_a = tmp_path / 'nomask_a.bam'
+        nomask_b = tmp_path / 'nomask_b.bam'
+        run_call(in_a, nomask_a, '--no-use-m5c')
+        run_call(in_b, nomask_b, '--no-use-m5c')
+        assert call_signature(nomask_a) != call_signature(nomask_b)
+
+        # 2) Fused fiberhmm-call (streaming & region-parallel): A and B MUST match,
+        #    while toggling CpGs inside the unmethylated ddda_ucg island (C) MUST differ.
+        fused_a = tmp_path / 'fused_a.bam'
+        fused_b = tmp_path / 'fused_b.bam'
+        fused_c = tmp_path / 'fused_c.bam'
+        fused_rp_a = tmp_path / 'fused_rp_a.bam'
+        fused_rp_b = tmp_path / 'fused_rp_b.bam'
+        run_call(in_a, fused_a)
+        run_call(in_b, fused_b)
+        run_call(in_c, fused_c)
+        run_call(in_a, fused_rp_a, '--region-parallel')
+        run_call(in_b, fused_rp_b, '--region-parallel')
+        sig_a = call_signature(fused_a)
+        assert sig_a[0] is not None and 'nuc.QQQ:' in sig_a[0]
+        assert call_signature(fused_b) == sig_a
+        assert call_signature(fused_rp_a) == sig_a
+        assert call_signature(fused_rp_b) == sig_a
+        assert call_signature(fused_c) != sig_a
+
+        # 3) Non-fused: fiberhmm-call --hmm-only -> fiberhmm-recall-nucs matches fused.
+        hmm_a = tmp_path / 'hmm_a.bam'
+        hmm_b = tmp_path / 'hmm_b.bam'
+        rec_a = tmp_path / 'rec_a.bam'
+        rec_b = tmp_path / 'rec_b.bam'
+        run_call(in_a, hmm_a, '--hmm-only')
+        run_call(in_b, hmm_b, '--hmm-only')
+        run_recall_nucs(hmm_a, rec_a)
+        run_recall_nucs(hmm_b, rec_b)
+        assert call_signature(rec_a) == sig_a
+        assert call_signature(rec_b) == sig_a
+    finally:
+        configure_daf_run_mask(0, 'keep-one')

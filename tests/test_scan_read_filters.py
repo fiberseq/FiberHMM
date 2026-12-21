@@ -975,8 +975,9 @@ def _located(value):
 @pytest.mark.parametrize('explicit', [False, True], ids=['no_policy', 'explicit_defaults'])
 def test_defaults_equal_331(tmp_path, explicit):
     """FiberHMM never filters by default: with no read policy, or with every filter key given at its default, the
-    scans (manifest, scan key, calibration records, tables, annotated BAMs) and the consensus loader give exactly
-    what 3.3.1 gave (tests/golden331.py wrote the golden at 3.3.1)."""
+    scans (manifest, scan key, calibration records, tables, annotated BAMs) and the consensus loader match the
+    committed golden (3.3.1 for Hia5, edge_ma, and consensus; DddA nuc-calibration entries updated for consistent
+    m5c_mask handling)."""
     import sys
     sys.path.insert(0, str(GOLDEN_331.parent.parent))
     from golden331 import capture

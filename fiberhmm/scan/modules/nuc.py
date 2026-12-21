@@ -94,9 +94,9 @@ _CHEMISTRY_PROFILES = {
 class NucModule(ScanModuleBase):
     name = 'nuc'
     version = '2.4'
-    #: r2: per-width reference medians placed at their classes' sampled widths, truncated-reference and geometry
-    #: support/cohort fixes (resumed scans recompute calibrations and units made before them)
-    implementation = 'r2'
+    #: r3: consistent DddA m5c_mask handling during nucleosome recall (resumed scans recompute
+    #: calibrations and units made before it; r2 added per-width reference medians and geometry updates)
+    implementation = 'r3'
     experimental = True
     reconcile = 'stitch'
     max_support_bp = 12_500

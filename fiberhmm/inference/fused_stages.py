@@ -59,6 +59,10 @@ def filter_nuc_derived_tf_calls(
     original_scan_intervals,
     obs,
     max_edge_ambiguity: int | None,
+    *,
+    m5c_mask=None,
+    m5c_llr_hit=None,
+    m5c_llr_miss=None,
 ):
     """Require two-sided boundary evidence for TF calls exposed by nuc recall.
 
@@ -77,13 +81,40 @@ def filter_nuc_derived_tf_calls(
     threshold = max(0, int(max_edge_ambiguity))
     original = [(int(start), int(end)) for start, end in original_scan_intervals]
     observations = np.asarray(obs)
+    mask_arr = None
+    m5c_hit_arr = None
+    m5c_miss_arr = None
+    if m5c_mask is not None:
+        mask_arr = np.asarray(m5c_mask, dtype=bool)
+        if len(mask_arr) != len(observations):
+            raise ValueError("m5c_mask length must match obs")
+        if (m5c_llr_hit is None) != (m5c_llr_miss is None):
+            raise ValueError(
+                "m5c_mask requires both m5c_llr_hit and m5c_llr_miss tables"
+            )
+        if m5c_llr_hit is not None:
+            m5c_hit_arr = np.asarray(m5c_llr_hit, dtype=np.float64)
+            m5c_miss_arr = np.asarray(m5c_llr_miss, dtype=np.float64)
 
     def _ambiguity_to_hit(index, step):
         ambiguity = 0
         while 0 <= index < len(observations):
             code = int(observations[index])
             if 0 <= code < N_CTX:  # deamination/methylation hit code
-                return ambiguity
+                masked_cpg = (
+                    mask_arr is not None
+                    and bool(mask_arr[index])
+                    and ((code % 64) // 16 == 3)
+                    and (
+                        m5c_hit_arr is None
+                        or (
+                            m5c_hit_arr[code] == 0.0
+                            and m5c_miss_arr[code] == 0.0
+                        )
+                    )
+                )
+                if not masked_cpg:
+                    return ambiguity
             ambiguity += 1
             if ambiguity > threshold:
                 break
@@ -669,6 +700,9 @@ def _build_fused_recall_result_with_nucs(
         split_min_llr=split_min_llr, split_min_opps=split_min_opps,
         nuc_min_size=nuc_min_size, phase_nrl=phase_nrl,
         nuc_profile=nuc_profile, recall_policy=nuc_recall_policy,
+        m5c_mask=m5c_mask,
+        m5c_llr_hit=nuc_m5c_llr_hit,
+        m5c_llr_miss=nuc_m5c_llr_miss,
     )
 
     # 2) finish baseline nucleosome refinement without TF/population evidence,
@@ -714,7 +748,8 @@ def _build_fused_recall_result_with_nucs(
     # 3b) promote nucleosome-sized TF leaks (>= unify_threshold) back to nuc+
     tf_calls, promoted = promote_large_tf_calls(
         tf_calls, obs, llr_hit, llr_miss, unify_threshold, nuc_min_size,
-        preserve_fragment=nuc_recall_policy == "topology")
+        preserve_fragment=nuc_recall_policy == "topology",
+        m5c_mask=m5c_mask, m5c_llr_hit=m5c_llr_hit, m5c_llr_miss=m5c_llr_miss)
     if nuc_profile is not None and derived_tf_max_edge_ambiguity is not None:
         original_scan = build_scan_intervals(
             ns,
@@ -729,6 +764,9 @@ def _build_fused_recall_result_with_nucs(
             original_scan,
             obs,
             derived_tf_max_edge_ambiguity,
+            m5c_mask=m5c_mask,
+            m5c_llr_hit=m5c_llr_hit,
+            m5c_llr_miss=m5c_llr_miss,
         )
     nuc_calls = drop_short_nucs_overlapping_promoted(
         nuc_calls, promoted, unify_threshold) + promoted
@@ -804,20 +842,23 @@ def _build_fused_recall_result_with_nucs_circular(
         (int(x) for x in apply_result.get("tiled_al", apply_result["al"])),
     ))
 
-    # 1) split + edge-refine in tiled coordinates (+ optional Pass-2 phase prior)
-    tiled_nucs, tiled_access = recall_nucs_in_read(
-        obs, tiled_ns, tiled_nl, tiled_len, nuc_llr_hit, nuc_llr_miss,
-        split_min_llr=split_min_llr, split_min_opps=split_min_opps,
-        nuc_min_size=nuc_min_size, phase_nrl=phase_nrl,
-        nuc_profile=nuc_profile, recall_policy=nuc_recall_policy,
-    )
-
     tiled_m5c_mask = m5c_mask
     if m5c_mask is not None and len(m5c_mask) != tiled_len:
         if len(m5c_mask) != read_length or tiled_len % read_length:
             raise ValueError("circular m5c mask must match one molecule or tiled observations")
         tiled_m5c_mask = np.tile(np.asarray(m5c_mask, dtype=bool),
                                  tiled_len // read_length)
+
+    # 1) split + edge-refine in tiled coordinates (+ optional Pass-2 phase prior)
+    tiled_nucs, tiled_access = recall_nucs_in_read(
+        obs, tiled_ns, tiled_nl, tiled_len, nuc_llr_hit, nuc_llr_miss,
+        split_min_llr=split_min_llr, split_min_opps=split_min_opps,
+        nuc_min_size=nuc_min_size, phase_nrl=phase_nrl,
+        nuc_profile=nuc_profile, recall_policy=nuc_recall_policy,
+        m5c_mask=tiled_m5c_mask,
+        m5c_llr_hit=nuc_m5c_llr_hit,
+        m5c_llr_miss=nuc_m5c_llr_miss,
+    )
     # 2) finish molecule-local baseline nucleosome refinement and re-derive
     # tiled MSPs. 3) run TF refinement once on that fixed configuration.
     if nuc_profile is not None:
@@ -853,7 +894,9 @@ def _build_fused_recall_result_with_nucs_circular(
     # 3b) promote nucleosome-sized TF leaks back to nuc+ (still tiled)
     tiled_tf, tiled_promoted = promote_large_tf_calls(
         tiled_tf, obs, llr_hit, llr_miss, unify_threshold, nuc_min_size,
-        preserve_fragment=nuc_recall_policy == "topology")
+        preserve_fragment=nuc_recall_policy == "topology",
+        m5c_mask=tiled_m5c_mask, m5c_llr_hit=m5c_llr_hit,
+        m5c_llr_miss=m5c_llr_miss)
     if nuc_profile is not None and derived_tf_max_edge_ambiguity is not None:
         original_scan = build_scan_intervals(
             tiled_ns,
@@ -868,6 +911,9 @@ def _build_fused_recall_result_with_nucs_circular(
             original_scan,
             obs,
             derived_tf_max_edge_ambiguity,
+            m5c_mask=tiled_m5c_mask,
+            m5c_llr_hit=m5c_llr_hit,
+            m5c_llr_miss=m5c_llr_miss,
         )
     tiled_nucs = drop_short_nucs_overlapping_promoted(
         tiled_nucs, tiled_promoted, unify_threshold) + tiled_promoted

@@ -1471,3 +1471,338 @@ def test_rotational_likelihood_reads_current_emissions():
             [HIT], [0], [1], profile, None, None,
         )
         np.testing.assert_allclose(matrix, [[np.log(probability / 0.8)]])
+
+
+def test_radial_split_in_read_respects_m5c_mask_matches_absent_cpgs():
+    """Toggling masked CpGs must not change radial dyad placement or edge inference."""
+    from fiberhmm.core.model_io import load_model_with_metadata
+    from fiberhmm.inference.nuc_recaller import (
+        attach_nuc_profile_emissions,
+        load_nuc_profile,
+        radial_split_in_read,
+    )
+    from fiberhmm.inference.tf_recaller import (
+        build_conditional_hit_tables,
+        build_llr_tables,
+        build_m5c_llr_tables,
+    )
+    from fiberhmm.models import _bundled_model_path, get_model_path
+
+    model, _, _ = load_model_with_metadata(get_model_path("ddda", tool="recall"))
+    hit, miss = build_llr_tables(model)
+    m5c_hit, m5c_miss = build_m5c_llr_tables(model)
+    prot, acc = build_conditional_hit_tables(model)
+    profile = attach_nuc_profile_emissions(
+        load_nuc_profile(_bundled_model_path("ddda_nuc_profile.json")),
+        prot,
+        acc,
+    )
+
+    length = 580
+    cpg_ctx = 48  # (48 % 64) // 16 == 3 -> 3' G (CpG context)
+    non_cpg_ctx = 0  # non-CpG context
+    base = np.full(length, NONTARGET, dtype=np.int32)
+    # Two clear non-CpG protected blocks with an accessible linker between them,
+    # plus dense CpG positions whose hit/miss state will be toggled.
+    for pos in range(20, 560, 5):
+        base[pos] = UNMETH_OFFSET + non_cpg_ctx
+    for pos in range(220, 340, 10):
+        base[pos] = non_cpg_ctx
+    # Unmasked CpG window [40, 100) (e.g. inside ddda_ucg); rest is masked.
+    mask = np.ones(length, dtype=bool)
+    mask[40:100] = False
+
+    masked_cpg_positions = list(range(140, 260, 4)) + list(range(300, 420, 4))
+    obs_hits = base.copy()
+    obs_misses = base.copy()
+    obs_absent = base.copy()
+    for pos in masked_cpg_positions:
+        obs_hits[pos] = cpg_ctx
+        obs_misses[pos] = UNMETH_OFFSET + cpg_ctx
+        obs_absent[pos] = NONTARGET
+
+    ns, nl = [0], [length]
+    # Without m5c_mask, the toggled CpGs genuinely alter the radial calls.
+    unmasked_hits = radial_split_in_read(obs_hits, ns, nl, length, profile, 85, hit, miss)
+    unmasked_misses = radial_split_in_read(obs_misses, ns, nl, length, profile, 85, hit, miss)
+    assert unmasked_hits != unmasked_misses
+
+    # With m5c_mask, masked CpG hits and misses both match absent CpGs exactly.
+    expected = recall_nucs_in_read(
+        obs_absent, ns, nl, length, hit, miss,
+        split_min_llr=4.0, split_min_opps=3, nuc_min_size=85,
+        nuc_profile=profile,
+    )
+    for variant in (obs_hits, obs_misses):
+        got = recall_nucs_in_read(
+            variant, ns, nl, length, hit, miss,
+            split_min_llr=4.0, split_min_opps=3, nuc_min_size=85,
+            nuc_profile=profile,
+            m5c_mask=mask, m5c_llr_hit=m5c_hit, m5c_llr_miss=m5c_miss,
+        )
+        assert got == expected
+
+    # Unmasked CpGs (mask=False) remain informative.
+    unmasked_a = obs_absent.copy()
+    unmasked_b = obs_absent.copy()
+    for pos in range(42, 98, 4):
+        unmasked_a[pos] = cpg_ctx
+        unmasked_b[pos] = UNMETH_OFFSET + cpg_ctx
+    got_a = recall_nucs_in_read(
+        unmasked_a, ns, nl, length, hit, miss,
+        split_min_llr=4.0, split_min_opps=3, nuc_min_size=85,
+        nuc_profile=profile, m5c_mask=mask,
+    )
+    got_b = recall_nucs_in_read(
+        unmasked_b, ns, nl, length, hit, miss,
+        split_min_llr=4.0, split_min_opps=3, nuc_min_size=85,
+        nuc_profile=profile, m5c_mask=mask,
+    )
+    assert got_a != got_b
+
+    # Mismatched mask length is rejected instead of silently mis-indexing.
+    with pytest.raises(ValueError, match="m5c_mask length"):
+        radial_split_in_read(
+            obs_hits, ns, nl, length, profile, 85, hit, miss,
+            m5c_mask=np.ones(length - 1, dtype=bool),
+        )
+
+
+def test_radial_split_fallback_density_edge_respects_m5c_mask():
+    """Fallback density-edge paths (without rotational emissions) also honour m5c_mask."""
+    from fiberhmm.inference.nuc_recaller import radial_split_in_read
+
+    radial = np.full(74, 0.05, dtype=np.float64)
+    profile = NucProfile(radial=radial, linker=0.70, half=73, min_sep=150, edge_frac=0.82)
+    length = 400
+    cpg_ctx = 48
+    obs_absent = np.full(length, NONTARGET, dtype=np.int32)
+    for pos in range(20, 380, 6):
+        obs_absent[pos] = UNMETH_OFFSET
+    for pos in range(220, 380, 6):
+        obs_absent[pos] = HIT
+
+    obs_cpg_hits = obs_absent.copy()
+    cpg_positions = list(range(61, 210, 4))
+    for pos in cpg_positions:
+        obs_cpg_hits[pos] = cpg_ctx
+        obs_absent[pos] = NONTARGET
+    mask = np.ones(length, dtype=bool)
+
+    expected = radial_split_in_read(obs_absent, [0], [length], length, profile, 85)
+    unmasked = radial_split_in_read(obs_cpg_hits, [0], [length], length, profile, 85)
+    masked = radial_split_in_read(
+        obs_cpg_hits, [0], [length], length, profile, 85, m5c_mask=mask,
+    )
+    assert unmasked != expected
+    assert masked == expected
+
+
+def test_non_radial_recall_nucs_in_read_respects_m5c_mask():
+    """Non-radial recall_nucs_in_read honours m5c_mask in split, phase, and edge passes."""
+    length = 420
+    cpg_ctx = 48
+    hit = np.full(N_CTX, -3.0, dtype=np.float64)
+    miss = np.full(N_CTX, 1.5, dtype=np.float64)
+    m5c_hit = hit.copy()
+    m5c_miss = miss.copy()
+    cpg_mask_ctx = ((np.arange(N_CTX) % 64) // 16) == 3
+    m5c_hit[cpg_mask_ctx] = 0.0
+    m5c_miss[cpg_mask_ctx] = 0.0
+
+    obs_absent = np.full(length, NONTARGET, dtype=np.int32)
+    for pos in range(10, 410, 10):
+        obs_absent[pos] = UNMETH_OFFSET
+    obs_cpg_split = obs_absent.copy()
+    # A burst of masked CpG hits in the middle would split the footprint if unmasked.
+    for pos in range(195, 225, 3):
+        obs_cpg_split[pos] = cpg_ctx
+    mask = np.ones(length, dtype=bool)
+
+    expected = recall_nucs_in_read(
+        obs_absent, [0], [length], length, hit, miss,
+        split_min_llr=4.0, split_min_opps=3, nuc_min_size=85, phase_nrl=185,
+    )
+    unmasked = recall_nucs_in_read(
+        obs_cpg_split, [0], [length], length, hit, miss,
+        split_min_llr=4.0, split_min_opps=3, nuc_min_size=85, phase_nrl=185,
+    )
+    assert unmasked != expected
+
+    masked_explicit = recall_nucs_in_read(
+        obs_cpg_split, [0], [length], length, hit, miss,
+        split_min_llr=4.0, split_min_opps=3, nuc_min_size=85, phase_nrl=185,
+        m5c_mask=mask, m5c_llr_hit=m5c_hit, m5c_llr_miss=m5c_miss,
+    )
+    masked_default = recall_nucs_in_read(
+        obs_cpg_split, [0], [length], length, hit, miss,
+        split_min_llr=4.0, split_min_opps=3, nuc_min_size=85, phase_nrl=185,
+        m5c_mask=mask,
+    )
+    assert masked_explicit == expected
+    assert masked_default == expected
+
+
+def test_promote_large_tf_calls_respects_m5c_mask():
+    """Masked CpG hits inside a >=90 bp TF call must not block promotion to a nucleosome."""
+    from fiberhmm.inference.tf_recaller import TFCall
+
+    cpg_ctx = 48
+    hit = np.full(N_CTX, -6.0, dtype=np.float64)
+    miss = np.full(N_CTX, 1.0, dtype=np.float64)
+    m5c_hit = hit.copy()
+    m5c_miss = miss.copy()
+    cpg_mask_ctx = ((np.arange(N_CTX) % 64) // 16) == 3
+    m5c_hit[cpg_mask_ctx] = 0.0
+    m5c_miss[cpg_mask_ctx] = 0.0
+
+    obs = np.full(200, NONTARGET, dtype=np.int32)
+    # 110-bp protected block [20, 130) with non-CpG misses; masked CpG hits near
+    # both outer flanks prevent the outer misses from qualifying in _refine_fragment,
+    # shrinking the unmasked protected span below nuc_min_size=85 (to ~60 bp).
+    for pos in range(20, 130, 5):
+        obs[pos] = UNMETH_OFFSET
+    cpg_flank_hits = [22, 27, 32, 37, 112, 117, 122, 127]
+    for pos in cpg_flank_hits:
+        obs[pos] = cpg_ctx
+    obs_absent = obs.copy()
+    obs_absent[cpg_flank_hits] = NONTARGET
+    mask = np.ones(len(obs), dtype=bool)
+    big_tf = [TFCall(start=20, length=110, llr=20.0, n_opps=22,
+                     left_ambiguity=1, right_ambiguity=1)]
+
+    # Without m5c_mask, the flanking CpG hits trim the refined core below
+    # nuc_min_size=85 so the call remains in tf_calls.
+    rem_unmasked, prom_unmasked = promote_large_tf_calls(
+        big_tf, obs, hit, miss, threshold=90, nuc_min_size=85,
+    )
+    assert len(rem_unmasked) == 1 and prom_unmasked == []
+
+    # With m5c_mask, promotion matches absent CpGs and promotes the call.
+    rem_expected, prom_expected = promote_large_tf_calls(
+        big_tf, obs_absent, hit, miss, threshold=90, nuc_min_size=85,
+    )
+    rem_masked, prom_masked = promote_large_tf_calls(
+        big_tf, obs, hit, miss, threshold=90, nuc_min_size=85,
+        m5c_mask=mask, m5c_llr_hit=m5c_hit, m5c_llr_miss=m5c_miss,
+    )
+    assert rem_expected == [] and len(prom_expected) == 1
+    assert rem_masked == rem_expected
+    assert prom_masked == prom_expected
+
+
+def test_accessible_configuration_evidence_masks_cpg_without_m5c_tables():
+    """_accessible_configuration_evidence honours m5c_mask even when m5c tables are omitted."""
+    from fiberhmm.inference.nuc_recaller import _accessible_configuration_evidence
+
+    cpg_ctx = 48
+    obs = np.array([cpg_ctx, UNMETH_OFFSET + cpg_ctx, HIT, UNMETH_OFFSET], dtype=np.int32)
+    mask = np.array([True, True, True, True])
+    hit = np.full(N_CTX, -2.0, dtype=np.float64)
+    miss = np.full(N_CTX, 1.0, dtype=np.float64)
+
+    opps, log_bf = _accessible_configuration_evidence(
+        obs, [(0, 4)], hit, miss, m5c_mask=mask,
+    )
+    assert opps == 2
+    assert np.isclose(log_bf, 2.0 - 1.0)
+
+    # Calibrated non-zero m5c tables are scored rather than silently dropped.
+    cal_hit = np.full(N_CTX, -0.5, dtype=np.float64)
+    cal_miss = np.full(N_CTX, 0.25, dtype=np.float64)
+    cal_opps, cal_log_bf = _accessible_configuration_evidence(
+        obs, [(0, 4)], hit, miss,
+        m5c_mask=mask, m5c_llr_hit=cal_hit, m5c_llr_miss=cal_miss,
+    )
+    assert cal_opps == 4
+    assert np.isclose(cal_log_bf, 0.5 - 0.25 + 2.0 - 1.0)
+
+
+def test_radial_recall_rejects_partial_or_calibrated_m5c_tables():
+    """Radial recall neutralizes masked CpGs and rejects partial or calibrated tables."""
+    from fiberhmm.inference.nuc_recaller import (
+        _rotational_wrapped_llr_matrix,
+        radial_split_in_read,
+    )
+
+    profile = NucProfile(
+        radial=np.full(74, 0.05, dtype=np.float64), linker=0.70, half=73,
+        min_sep=150, edge_frac=0.82, rotation_period=10.0,
+        rotation_phase_bins=2, rotation_fraction=0.5,
+        protected_hit=np.full(N_CTX, 0.1), accessible_hit=np.full(N_CTX, 0.8),
+    )
+    obs = np.full(200, UNMETH_OFFSET, dtype=np.int32)
+    mask = np.ones(200, dtype=bool)
+    hit = np.full(N_CTX, -2.0, dtype=np.float64)
+    miss = np.full(N_CTX, 1.0, dtype=np.float64)
+    cal_hit = np.full(N_CTX, -0.5, dtype=np.float64)
+    cal_miss = np.full(N_CTX, 0.25, dtype=np.float64)
+
+    with pytest.raises(ValueError, match="requires both"):
+        radial_split_in_read(
+            obs, [0], [200], 200, profile, 85, hit, miss,
+            m5c_mask=mask, m5c_llr_hit=cal_hit,
+        )
+    with pytest.raises(ValueError, match="calibrated methylated-CpG"):
+        radial_split_in_read(
+            obs, [0], [200], 200, profile, 85, hit, miss,
+            m5c_mask=mask, m5c_llr_hit=cal_hit, m5c_llr_miss=cal_miss,
+        )
+    with pytest.raises(ValueError, match="calibrated methylated-CpG"):
+        _rotational_wrapped_llr_matrix(
+            obs, [0, 1], [1, 2], profile, hit, miss,
+            m5c_mask=mask, m5c_llr_hit=cal_hit, m5c_llr_miss=cal_miss,
+        )
+    with pytest.raises(ValueError, match="calibrated methylated-CpG"):
+        validate_radial_access_in_read(
+            obs, [0], [200], [NucCall(10, 140, 200, 10, 10, dyad=80)], (), 200,
+            hit, miss, min_llr=4.0, min_opps=3, nuc_min_size=85,
+            nuc_profile=profile, m5c_mask=mask,
+            m5c_llr_hit=cal_hit, m5c_llr_miss=cal_miss,
+        )
+
+
+def test_mask_only_radial_extension_and_fallback_without_llr_tables():
+    """Mask-only validate_radial_access_in_read with provisional TFs and
+    radial_split_in_read without LLR tables handle omitted tables cleanly."""
+    from fiberhmm.inference.nuc_recaller import radial_split_in_read
+    from fiberhmm.inference.tf_recaller import TFCall
+
+    profile = NucProfile(
+        radial=np.full(74, 0.05, dtype=np.float64), linker=0.70, half=73,
+        min_sep=150, edge_frac=0.82, rotation_period=10.0,
+        rotation_phase_bins=2, rotation_fraction=0.5,
+        protected_hit=np.full(N_CTX, 0.1), accessible_hit=np.full(N_CTX, 0.8),
+    )
+    obs = np.full(140, NONTARGET, dtype=np.int32)
+    obs[:10] = UNMETH_OFFSET
+    obs[10:130:5] = UNMETH_OFFSET
+    mask = np.ones(140, dtype=bool)
+    hit = np.full(N_CTX, -2.0, dtype=np.float64)
+    miss = np.full(N_CTX, 1.0, dtype=np.float64)
+    radial_nucs = [NucCall(0, 120, 200, 10, 10, dyad=60, radial_start=0, radial_end=120)]
+    provisional_tfs = [TFCall(0, 10, 8.0, 10, 0, 0)]
+
+    validated, access = validate_radial_access_in_read(
+        obs, [10], [120], radial_nucs, provisional_tfs, 140, hit, miss,
+        min_llr=4.0, min_opps=3, nuc_min_size=85,
+        nuc_profile=profile, m5c_mask=mask,
+    )
+    assert len(validated) == 1
+
+    # Short mask is rejected with ValueError before indexing.
+    with pytest.raises(ValueError, match="m5c_mask length"):
+        validate_radial_access_in_read(
+            obs, [10], [120], radial_nucs, provisional_tfs, 140, hit, miss,
+            min_llr=4.0, min_opps=3, nuc_min_size=85,
+            nuc_profile=profile, m5c_mask=np.ones(5, dtype=bool),
+        )
+
+    # Attached rotational profile without ordinary LLR tables falls back cleanly.
+    obs_fb = np.full(320, NONTARGET, dtype=np.int32)
+    obs_fb[10:200:4] = UNMETH_OFFSET
+    obs_fb[200:310:4] = HIT
+    nucs_fb, _ = radial_split_in_read(
+        obs_fb, [0], [320], 320, profile, 85, m5c_mask=np.ones(320, dtype=bool),
+    )
+    assert len(nucs_fb) >= 1
