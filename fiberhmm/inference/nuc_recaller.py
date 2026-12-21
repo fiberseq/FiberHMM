@@ -469,40 +469,45 @@ def _rotational_wrapped_llr_matrix(
     rotation_fraction = float(np.clip(
         profile.rotation_fraction, 0.0, 1.0,
     ))
-    matrix = []
-    log_weights = []
-    for period, phase, log_weight in grid:
-        phase_distance = np.abs(
-            np.mod(dist - phase + 0.5 * period, period) - 0.5 * period
-        )
-        band = np.exp(-0.5 * np.square(phase_distance / band_sd))
-        # ``radial`` is already averaged over helical register. Modulate it by
-        # a mean-one wrapped Gaussian so the rotation model redistributes, but
-        # never inflates, the calibrated per-distance accessibility.
-        mean_band = (
-            sqrt(2.0 * np.pi) * band_sd / period
-            * erf(period / (2.0 * sqrt(2.0) * band_sd))
-        )
-        modulation = (
-            (1.0 - rotation_fraction)
-            + rotation_fraction * band / max(mean_band, 1e-6)
-        )
-        accessibility = np.clip(base_accessibility * modulation, 0.0, 0.999)
-        wrapped_probability = (
-            (1.0 - accessibility) * protected_probability
-            + accessibility * accessible_probability
-        )
-        row = np.zeros(len(pos), dtype=np.float64)
-        row[hits] = np.log(
-            wrapped_probability[hits] / accessible_probability[hits]
-        )
-        row[misses] = np.log(
-            (1.0 - wrapped_probability[misses])
-            / (1.0 - accessible_probability[misses])
-        )
-        matrix.append(row)
-        log_weights.append(log_weight)
-    return np.asarray(matrix), np.asarray(log_weights)
+    # Rows are phase hypotheses, columns are informative positions. Keep the
+    # full column layout for the edge prefix sums, including neutral zeros.
+    periods, phases, log_weights = np.asarray(grid, dtype=np.float64).T.copy()
+    matrix = np.zeros((len(grid), len(pos)), dtype=np.float64)
+    informative = hits | misses
+    if not np.any(informative):
+        return matrix, log_weights
+
+    period = periods[:, None]
+    phase_distance = np.abs(
+        np.mod(dist[informative] - phases[:, None] + 0.5 * period, period)
+        - 0.5 * period
+    )
+    band = np.exp(-0.5 * np.square(phase_distance / band_sd))
+    # The radial profile already averages over helical register. Normalize
+    # each wrapped Gaussian by its mean to redistribute that accessibility.
+    mean_band = np.asarray([
+        sqrt(2.0 * np.pi) * band_sd / p
+        * erf(p / (2.0 * sqrt(2.0) * band_sd))
+        for p, _, _ in grid
+    ])
+    modulation = (
+        (1.0 - rotation_fraction)
+        + rotation_fraction * band / np.maximum(mean_band[:, None], 1e-6)
+    )
+    accessibility = np.clip(
+        base_accessibility[informative] * modulation, 0.0, 0.999,
+    )
+    linker = accessible_probability[informative]
+    wrapped = (
+        (1.0 - accessibility) * protected_probability[informative]
+        + accessibility * linker
+    )
+    # Misses contribute the log ratio of the complementary probabilities.
+    missed = misses[informative]
+    wrapped[:, missed] = 1.0 - wrapped[:, missed]
+    linker[missed] = 1.0 - linker[missed]
+    matrix[:, informative] = np.log(wrapped / linker)
+    return matrix, log_weights
 
 
 def _direct_edge_break_surprisal_scores(

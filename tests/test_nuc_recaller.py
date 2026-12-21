@@ -1416,3 +1416,58 @@ def test_ddda_radial_recall_handles_a_30bp_read():
         assert 0 <= call.start and call.start + call.length <= length
     for start, size in accessible:
         assert 0 <= start and start + size <= length
+
+
+def test_rotational_likelihood_keeps_neutral_columns_and_phase_order():
+    from fiberhmm.inference.nuc_recaller import _rotational_wrapped_llr_matrix
+
+    profile = NucProfile(
+        radial=np.array([0.0, 0.1, 0.2]), linker=0.5, half=2,
+        min_sep=1, edge_frac=0.5, rotation_period=10.0,
+        rotation_period_sd=0.5, rotation_phase_bins=2, rotation_fraction=0.6,
+        protected_hit=np.full(N_CTX, 0.1), accessible_hit=np.full(N_CTX, 0.8),
+    )
+    obs = np.array([HIT, NONTARGET, MISS, 48, MISS + 48])
+    matrix, weights = _rotational_wrapped_llr_matrix(
+        obs, [4, 3, 2, 1, 0], [3, 2, 1, 0, 1], profile, None, None,
+        m5c_mask=[False, False, False, True, True],
+    )
+    np.testing.assert_array_equal(weights, np.repeat([-2, -0.5, 0, -0.5, -2], 2))
+    np.testing.assert_array_equal(matrix[:, [0, 1, 3]], np.zeros((10, 3)))
+    # A miss and hit at the same distance use complementary probabilities.
+    np.testing.assert_allclose(
+        0.2 * np.exp(matrix[:, 2]) + 0.8 * np.exp(matrix[:, 4]), 1.0,
+    )
+    # Reference values from the row-wise implementation at the nominal period.
+    np.testing.assert_allclose(
+        matrix[4:6, 4], [-0.8005778232220141, -1.634035355237984],
+        atol=1e-12, rtol=0,
+    )
+
+    empty, empty_weights = _rotational_wrapped_llr_matrix(
+        obs, [1], [1], profile, None, None,
+    )
+    np.testing.assert_array_equal(empty, np.zeros((10, 1)))
+    np.testing.assert_array_equal(empty_weights, weights)
+
+
+def test_rotational_likelihood_reads_current_emissions():
+    from fiberhmm.inference.nuc_recaller import (
+        _rotational_wrapped_llr_matrix,
+        attach_nuc_profile_emissions,
+    )
+
+    protected = np.full(N_CTX, 0.1)
+    profile = attach_nuc_profile_emissions(
+        NucProfile(
+            radial=np.zeros(2), linker=0.5, half=1, min_sep=1, edge_frac=0.5,
+            rotation_period=10.0, rotation_fraction=0.5,
+        ),
+        protected, np.full(N_CTX, 0.8),
+    )
+    for probability in (0.1, 0.4):
+        protected[0] = probability
+        matrix, _ = _rotational_wrapped_llr_matrix(
+            [HIT], [0], [1], profile, None, None,
+        )
+        np.testing.assert_allclose(matrix, [[np.log(probability / 0.8)]])
