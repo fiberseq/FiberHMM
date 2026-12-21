@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.3.3
+
+### Changed
+
+- Faster DddA calling (vectorized rotational likelihoods; thanks @bchick, #22).
+- DddA: more consistent handling of the m5C/CpG mask during nucleosome recall.
+- Nucleosome scan cache version updated.
+
 ## 3.3.2
 
 ### Changed
