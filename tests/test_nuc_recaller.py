@@ -1559,6 +1559,17 @@ def test_rotational_likelihood_matches_rowwise_reference():
             np.testing.assert_array_equal(got_w, ref_w)
             np.testing.assert_array_equal(got_m, ref_m)
 
+    # Scalar and singleton distances broadcast across positions.
+    obs_short = np.array([3, UNMETH_OFFSET + 19, NONTARGET, 51, UNMETH_OFFSET + 7])
+    pos_short = [4, 3, 2, 1, 0]
+    for scalar_or_singleton in (9, 9.5, [9.5], np.array([9.5])):
+        got_m, got_w = _rotational_wrapped_llr_matrix(
+            obs_short, pos_short, scalar_or_singleton, profile, None, None,
+        )
+        ref_m, ref_w = rowwise_reference(obs_short, pos_short, scalar_or_singleton, profile)
+        np.testing.assert_array_equal(got_w, ref_w)
+        np.testing.assert_array_equal(got_m, ref_m)
+
 
 def test_rotational_likelihood_reads_current_emissions():
     from fiberhmm.inference.nuc_recaller import (
