@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.3.4
+
+### Changed
+
+- DddA calling: bound temporary scratch memory during rotational likelihood scoring on wide windows by tiling informative columns in 512-column blocks (73% lower peak scratch memory on 4,096-column windows, byte-exact; thanks @bchick, #23).
+
 ## 3.3.3
 
 ### Changed
