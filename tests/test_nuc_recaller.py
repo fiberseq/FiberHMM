@@ -1451,6 +1451,126 @@ def test_rotational_likelihood_keeps_neutral_columns_and_phase_order():
     np.testing.assert_array_equal(empty_weights, weights)
 
 
+def test_rotational_likelihood_matches_rowwise_reference():
+    from math import erf, sqrt
+
+    from fiberhmm.inference.nuc_recaller import (
+        _rotation_grid,
+        _rotational_wrapped_llr_matrix,
+    )
+
+    def rowwise_reference(observations, positions, distances, profile, m5c_mask=None):
+        grid = _rotation_grid(profile)
+        obs = np.asarray(observations)
+        pos = np.asarray(positions, dtype=np.int64)
+        dist = np.broadcast_to(np.asarray(distances, dtype=np.float64), pos.shape)
+        codes = obs[pos]
+        hits = (codes >= 0) & (codes < N_CTX)
+        misses = (codes >= UNMETH_OFFSET) & (codes < UNMETH_OFFSET + N_CTX)
+        contexts = np.zeros(len(pos), dtype=np.int64)
+        contexts[hits] = codes[hits]
+        contexts[misses] = codes[misses] - UNMETH_OFFSET
+        if m5c_mask is not None:
+            methylated = np.asarray(m5c_mask, dtype=bool)[pos]
+            masked_cpg = methylated & ((contexts % 64) // 16 == 3)
+            hits &= ~masked_cpg
+            misses &= ~masked_cpg
+        protected_p = np.clip(
+            np.asarray(profile.protected_hit, dtype=np.float64)[contexts],
+            1e-12, 1.0 - 1e-12,
+        )
+        accessible_p = np.clip(
+            np.asarray(profile.accessible_hit, dtype=np.float64)[contexts],
+            1e-12, 1.0 - 1e-12,
+        )
+        radial = np.clip(
+            np.nan_to_num(np.asarray(profile.radial, dtype=np.float64), nan=0.05),
+            0.0, float(profile.linker),
+        )
+        r_idx = np.minimum(dist.astype(np.int64), min(int(profile.half), radial.size - 1))
+        base_acc = np.clip(radial[r_idx] / max(float(profile.linker), 1e-6), 0.0, 0.95)
+        band_sd = max(0.25, float(profile.rotation_band_sd))
+        rot_frac = float(np.clip(profile.rotation_fraction, 0.0, 1.0))
+        rows = []
+        weights = []
+        for period, phase, log_weight in grid:
+            phase_dist = np.abs(
+                np.mod(dist - phase + 0.5 * period, period) - 0.5 * period
+            )
+            band = np.exp(-0.5 * np.square(phase_dist / band_sd))
+            mean_band = (
+                sqrt(2.0 * np.pi) * band_sd / period
+                * erf(period / (2.0 * sqrt(2.0) * band_sd))
+            )
+            mod = (1.0 - rot_frac) + rot_frac * band / max(mean_band, 1e-6)
+            acc = np.clip(base_acc * mod, 0.0, 0.999)
+            wrapped = (1.0 - acc) * protected_p + acc * accessible_p
+            row = np.zeros(len(pos), dtype=np.float64)
+            row[hits] = np.log(wrapped[hits] / accessible_p[hits])
+            row[misses] = np.log(
+                (1.0 - wrapped[misses]) / (1.0 - accessible_p[misses])
+            )
+            rows.append(row)
+            weights.append(log_weight)
+        return np.asarray(rows, dtype=np.float64), np.asarray(weights, dtype=np.float64)
+
+    rng = np.random.default_rng(20261221)
+    radial = rng.uniform(0.0, 0.55, size=65)
+    radial[7] = np.nan
+    protected_hit = rng.uniform(0.005, 0.35, size=N_CTX)
+    accessible_hit = rng.uniform(0.45, 0.98, size=N_CTX)
+    protected_hit[0], accessible_hit[1] = 0.0, 1.0  # exercise 1e-12 clipping
+    profile = NucProfile(
+        radial=radial, linker=0.45, half=60, min_sep=100, edge_frac=0.5,
+        rotation_period=10.3, rotation_period_sd=0.35, rotation_phase=1.2,
+        rotation_phase_sd=0.25, rotation_phase_bins=4, rotation_band_sd=1.4,
+        rotation_fraction=0.65, protected_hit=protected_hit,
+        accessible_hit=accessible_hit,
+    )
+
+    # Count informative columns separately from the neutral and masked ones.
+    # Include both sides of the first two 512-column boundaries.
+    for m in (0, 17, 511, 512, 513, 1023, 1024, 1025):
+        active = rng.integers(0, N_CTX, size=m, dtype=np.int32)
+        active[rng.random(m) < 0.5] += UNMETH_OFFSET
+        if m:
+            # Force a hit and a miss at the two clipped probability limits.
+            active[:2] = [0, UNMETH_OFFSET + 1]
+        for sparse in (False, True):
+            obs = active
+            mask = None
+            if sparse:
+                # Context 51 has a CpG. Mask both a hit and a miss.
+                neutral = np.tile([NONTARGET, 51, UNMETH_OFFSET + 51], 19)
+                obs = np.concatenate((active, neutral)).astype(np.int32)
+                mask = np.arange(len(obs)) >= m
+            positions = rng.permutation(len(obs))
+            distances = rng.integers(0, 120, size=len(obs)) + rng.choice(
+                [0.0, 0.25, 0.5], size=len(obs)
+            )
+            distances[positions < 2] = 7.5  # radial[7] is NaN
+            got_m, got_w = _rotational_wrapped_llr_matrix(
+                obs, positions, distances, profile, None, None, m5c_mask=mask,
+            )
+            ref_m, ref_w = rowwise_reference(
+                obs, positions, distances, profile, m5c_mask=mask,
+            )
+            assert np.count_nonzero(ref_m.any(axis=0)) == m
+            np.testing.assert_array_equal(got_w, ref_w)
+            np.testing.assert_array_equal(got_m, ref_m)
+
+    # Scalar and singleton distances broadcast across positions.
+    obs_short = np.array([3, UNMETH_OFFSET + 19, NONTARGET, 51, UNMETH_OFFSET + 7])
+    pos_short = [4, 3, 2, 1, 0]
+    for scalar_or_singleton in (9, 9.5, [9.5], np.array([9.5])):
+        got_m, got_w = _rotational_wrapped_llr_matrix(
+            obs_short, pos_short, scalar_or_singleton, profile, None, None,
+        )
+        ref_m, ref_w = rowwise_reference(obs_short, pos_short, scalar_or_singleton, profile)
+        np.testing.assert_array_equal(got_w, ref_w)
+        np.testing.assert_array_equal(got_m, ref_m)
+
+
 def test_rotational_likelihood_reads_current_emissions():
     from fiberhmm.inference.nuc_recaller import (
         _rotational_wrapped_llr_matrix,
@@ -1458,19 +1578,22 @@ def test_rotational_likelihood_reads_current_emissions():
     )
 
     protected = np.full(N_CTX, 0.1)
+    accessible = np.full(N_CTX, 0.8)
     profile = attach_nuc_profile_emissions(
         NucProfile(
             radial=np.zeros(2), linker=0.5, half=1, min_sep=1, edge_frac=0.5,
             rotation_period=10.0, rotation_fraction=0.5,
         ),
-        protected, np.full(N_CTX, 0.8),
+        protected, accessible,
     )
-    for probability in (0.1, 0.4):
-        protected[0] = probability
+    for p_hit, a_hit in ((0.1, 0.8), (0.4, 0.8), (0.4, 0.65), (0.15, 0.9)):
+        protected[2] = p_hit
+        accessible[2] = a_hit
         matrix, _ = _rotational_wrapped_llr_matrix(
-            [HIT], [0], [1], profile, None, None,
+            [HIT + 2, MISS + 2], [0, 1], [1, 1], profile, None, None,
         )
-        np.testing.assert_allclose(matrix, [[np.log(probability / 0.8)]])
+        expected = [[np.log(p_hit / a_hit), np.log((1.0 - p_hit) / (1.0 - a_hit))]]
+        np.testing.assert_allclose(matrix, expected)
 
 
 def test_radial_split_in_read_respects_m5c_mask_matches_absent_cpgs():

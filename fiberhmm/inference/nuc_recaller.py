@@ -489,6 +489,9 @@ def _rotation_grid(profile: NucProfile):
     return rows
 
 
+_ROTATIONAL_LLR_BLOCK_COLS = 512
+
+
 def _rotational_wrapped_llr_matrix(
     observations,
     positions,
@@ -516,6 +519,8 @@ def _rotational_wrapped_llr_matrix(
     obs = np.asarray(observations)
     pos = np.asarray(positions, dtype=np.int64)
     dist = np.asarray(distances, dtype=np.float64)
+    if dist.shape != pos.shape:
+        dist = np.broadcast_to(dist, pos.shape)
     codes = obs[pos]
     hits = (codes >= 0) & (codes < N_CTX)
     misses = (
@@ -574,11 +579,6 @@ def _rotational_wrapped_llr_matrix(
         return matrix, log_weights
 
     period = periods[:, None]
-    phase_distance = np.abs(
-        np.mod(dist[informative] - phases[:, None] + 0.5 * period, period)
-        - 0.5 * period
-    )
-    band = np.exp(-0.5 * np.square(phase_distance / band_sd))
     # The radial profile already averages over helical register. Normalize
     # each wrapped Gaussian by its mean to redistribute that accessibility.
     mean_band = np.asarray([
@@ -586,23 +586,38 @@ def _rotational_wrapped_llr_matrix(
         * erf(p / (2.0 * sqrt(2.0) * band_sd))
         for p, _, _ in grid
     ])
-    modulation = (
-        (1.0 - rotation_fraction)
-        + rotation_fraction * band / np.maximum(mean_band[:, None], 1e-6)
-    )
-    accessibility = np.clip(
-        base_accessibility[informative] * modulation, 0.0, 0.999,
-    )
-    linker = accessible_probability[informative]
-    wrapped = (
-        (1.0 - accessibility) * protected_probability[informative]
-        + accessibility * linker
-    )
-    # Misses contribute the log ratio of the complementary probabilities.
-    missed = misses[informative]
-    wrapped[:, missed] = 1.0 - wrapped[:, missed]
-    linker[missed] = 1.0 - linker[missed]
-    matrix[:, informative] = np.log(wrapped / linker)
+    mean_band_denom = np.maximum(mean_band[:, None], 1e-6)
+    # Keep the original boolean indexing on typical windows. Only wider
+    # windows need indices to split the informative columns into blocks.
+    width = _ROTATIONAL_LLR_BLOCK_COLS
+    if len(pos) <= width:
+        blocks = (informative,)
+    else:
+        indices = np.flatnonzero(informative)
+        blocks = (indices[i:i + width] for i in range(0, len(indices), width))
+    for cols in blocks:
+        phase_distance = np.abs(
+            np.mod(dist[cols] - phases[:, None] + 0.5 * period, period)
+            - 0.5 * period
+        )
+        band = np.exp(-0.5 * np.square(phase_distance / band_sd))
+        modulation = (
+            (1.0 - rotation_fraction)
+            + rotation_fraction * band / mean_band_denom
+        )
+        accessibility = np.clip(
+            base_accessibility[cols] * modulation, 0.0, 0.999,
+        )
+        linker = accessible_probability[cols]
+        wrapped = (
+            (1.0 - accessibility) * protected_probability[cols]
+            + accessibility * linker
+        )
+        # Misses contribute the log ratio of the complementary probabilities.
+        missed = misses[cols]
+        wrapped[:, missed] = 1.0 - wrapped[:, missed]
+        linker[missed] = 1.0 - linker[missed]
+        matrix[:, cols] = np.log(wrapped / linker)
     return matrix, log_weights
 
 
