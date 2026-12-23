@@ -9,7 +9,7 @@ function takes beyond those shown here.
 
 ```python
 import fiberhmm
-fiberhmm.__version__          # "3.3.4"
+fiberhmm.__version__          # "3.3.5"
 ```
 
 | Name | Signature | Purpose |

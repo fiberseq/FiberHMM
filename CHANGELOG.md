@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.3.5
+
+### Fixed
+
+- `fiberhmm-extract`: split query-space features (`tf`, `nuc`, `msp`, legacy `ns`/`nl` & `as`/`al`, DddA `m5c`, and duplex `both_strand`) into separate contiguous reference BED12 blocks across CIGAR `D` (deletion) and `N` (splice skip) gaps instead of spanning endpoints and inflating `blockSizes`, while keeping insertions contiguous, propagating per-block quality scores for `--block-scores`, and preserving single-row multi-block BED12 invariants for `--circular-groups` (thanks @PeiyuShii, #19).
+
 ## 3.3.4
 
 ### Changed
