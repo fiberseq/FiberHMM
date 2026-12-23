@@ -390,25 +390,67 @@ def _annotate_circular_parts(annotations, read_length: int):
     return annotations
 
 
+def _query_span_to_ref_blocks(query_to_ref, qstart, qend):
+    """Contiguous reference blocks ``[(start, end), ...]`` covered by ``[qstart, qend)``.
+
+    Each returned ``(start, end)`` is a half-open, contiguous reference run
+    of aligned bases inside ``[qstart, qend)``.  Unaligned query positions
+    (soft-clips ``S``, insertions ``I``) are skipped without splitting the
+    block because aligned bases flanking an insertion remain contiguous on
+    the reference (``ref[i+1] == ref[i] + 1``).  Reference deletions/skips
+    (CIGAR ``D``/``N``) advance the reference coordinate by more than 1
+    (``ref[i+1] > ref[i] + 1``) and split the span into separate reference
+    blocks so deleted reference sequence is never absorbed into BED
+    ``blockSizes``.
+
+    Returns an empty list when no base inside ``[qstart, qend)`` is aligned.
+    """
+    lo = max(0, int(qstart))
+    hi = min(len(query_to_ref), int(qend))
+    if hi <= lo:
+        return []
+    span = np.asarray(query_to_ref[lo:hi])
+    refs = span[span >= 0]
+    if refs.size == 0:
+        return []
+    if refs.size == 1:
+        r = int(refs[0])
+        return [(r, r + 1)]
+    if refs[0] > refs[-1]:
+        refs = refs[::-1]
+    breaks = np.flatnonzero(np.diff(refs) != 1)
+    if breaks.size == 0:
+        return [(int(refs[0]), int(refs[-1]) + 1)]
+    starts = np.empty(breaks.size + 1, dtype=np.intp)
+    ends = np.empty(breaks.size + 1, dtype=np.intp)
+    starts[0] = 0
+    starts[1:] = breaks + 1
+    ends[:-1] = breaks
+    ends[-1] = refs.size - 1
+    return [(int(refs[s]), int(refs[e]) + 1) for s, e in zip(starts, ends)]
+
+
 def _query_span_to_ref_block(query_to_ref, qstart, qend):
-    """Reference block ``[start, end)`` covered by query span ``[qstart, qend)``.
+    """Outer reference block ``[start, end)`` covered by query span ``[qstart, qend)``.
 
     The block runs from the first aligned base at or after ``qstart`` to the
     last aligned base before ``qend``, so an interval whose first or last
     base is soft-clipped or inserted keeps its aligned part instead of being
     dropped. Returns None only when no base inside the span is aligned.
+
+    BED12 extraction uses :func:`_query_span_to_ref_blocks` so CIGAR ``D``/``N``
+    gaps split into separate blocks instead of inflating block lengths.
     """
-    lo = max(0, int(qstart))
-    hi = min(len(query_to_ref), int(qend))
-    if hi <= lo:
+    blocks = _query_span_to_ref_blocks(query_to_ref, qstart, qend)
+    if not blocks:
         return None
-    span = np.asarray(query_to_ref[lo:hi])
-    aligned = np.flatnonzero(span >= 0)
-    if aligned.size == 0:
-        return None
-    first = int(span[aligned[0]])
-    last = int(span[aligned[-1]])
-    return min(first, last), max(first, last) + 1
+    return blocks[0][0], blocks[-1][1]
+
+
+def _annotation_to_ref_blocks(ann, query_to_ref):
+    qstart = int(ann['start'])
+    qend = qstart + int(ann['length'])
+    return _query_span_to_ref_blocks(query_to_ref, qstart, qend)
 
 
 def _annotation_to_ref_block(ann, query_to_ref):
@@ -443,16 +485,16 @@ def _extract_ma_interval_type(
     read_id = read.query_name
 
     blocks = []
+    ann_entries = []
     for ann in annotations:
         quals = ann['quals']
         if target_name == 'tf':
             tq = int(quals[0]) if len(quals) >= 1 else 0
             if tq < min_tq:
                 continue
-        block = _annotation_to_ref_block(ann, query_to_ref)
-        if block is None:
+        ref_blocks = _annotation_to_ref_blocks(ann, query_to_ref)
+        if not ref_blocks:
             continue
-        ref_start, ref_end = block
         if target_name == 'tf':
             qvals = (
                 int(quals[0]) if len(quals) >= 1 else 0,
@@ -471,16 +513,24 @@ def _extract_ma_interval_type(
         else:
             qvals = (0,)
             score = 0
-        blocks.append((ref_start, ref_end, score, qvals, ann))
-
-    if not blocks:
-        return 0
+        if circular_groups:
+            ann_entries.append((ref_blocks, score, qvals, ann))
+        else:
+            for ref_start, ref_end in ref_blocks:
+                blocks.append((ref_start, ref_end, score, qvals, ann))
 
     if circular_groups:
-        for ref_start, ref_end, score, qvals, ann in sorted(blocks, key=lambda x: x[0]):
+        if not ann_entries:
+            return 0
+        ann_entries.sort(key=lambda x: (x[0][0][0], x[0][-1][1]))
+        for ref_blocks, score, qvals, ann in ann_entries:
+            chrom_start = ref_blocks[0][0]
+            chrom_end = max(e for _, e in ref_blocks)
             extra = []
             if block_scores:
-                extra.extend(str(v) for v in qvals)
+                extra.extend(
+                    ','.join(str(v) for _ in ref_blocks) for v in qvals
+                )
             extra.extend([
                 ann['circ_id'],
                 ann['circ_part'],
@@ -494,18 +544,21 @@ def _extract_ma_interval_type(
             if ann['circ_id'] != '.':
                 name = f"{read_id}|{target_name}|{ann['circ_id']}|{ann['circ_part']}/{ann['circ_parts']}"
             row = _bed12_row(
-                ref_name, ref_start, ref_end, name,
+                ref_name, chrom_start, chrom_end, name,
                 score if with_scores else 0,
                 strand,
-                [(ref_start, ref_end)],
+                ref_blocks,
                 extra,
             )
             bed_out.write(row + "\n")
-        return len(blocks)
+        return sum(len(ref_blocks) for ref_blocks, *_ in ann_entries)
 
-    blocks.sort(key=lambda x: x[0])
+    if not blocks:
+        return 0
+
+    blocks.sort(key=lambda x: (x[0], x[1]))
     chrom_start = blocks[0][0]
-    chrom_end = blocks[-1][1]
+    chrom_end = max(b[1] for b in blocks)
     mean_score = int(sum(b[2] for b in blocks) / len(blocks)) if with_scores else 0
     extra = []
     if block_scores:
@@ -913,24 +966,24 @@ def _extract_footprints(read, bed_out, with_scores: bool,
     for i, (qstart, length) in enumerate(zip(ns, nl)):
         qend = qstart + length
 
-        block = _query_span_to_ref_block(query_to_ref, qstart, qend)
-        if block is None:
+        ref_blocks = _query_span_to_ref_blocks(query_to_ref, qstart, qend)
+        if not ref_blocks:
             continue
-        ref_start, ref_end = block
 
         score = 0
         if scores is not None and i < len(scores):
             score = int(scores[i])
 
-        blocks.append((ref_start, ref_end, score))
+        for ref_start, ref_end in ref_blocks:
+            blocks.append((ref_start, ref_end, score))
 
     if not blocks:
         return 0
 
-    blocks.sort(key=lambda x: x[0])
+    blocks.sort(key=lambda x: (x[0], x[1]))
 
     chrom_start = blocks[0][0]
-    chrom_end = blocks[-1][1]
+    chrom_end = max(b[1] for b in blocks)
     block_count = len(blocks)
     block_sizes = ','.join(str(e - s) for s, e, _ in blocks)
     block_starts = ','.join(str(s - chrom_start) for s, _, _ in blocks)
@@ -1031,18 +1084,16 @@ def _extract_tfs(read, bed_out, with_scores: bool, min_tq: int,
     blocks = []  # (ref_start, ref_end, tq, el, er)
     for qstart, length, tq, el, er in tfs_with_quality:
         qend = qstart + length
-        block = _query_span_to_ref_block(query_to_ref, qstart, qend)
-        if block is None:
-            continue
-        blocks.append((block[0], block[1], tq, el, er))
+        for ref_start, ref_end in _query_span_to_ref_blocks(query_to_ref, qstart, qend):
+            blocks.append((ref_start, ref_end, tq, el, er))
 
     if not blocks:
         return 0
 
-    blocks.sort(key=lambda x: x[0])
+    blocks.sort(key=lambda x: (x[0], x[1]))
 
     chrom_start = blocks[0][0]
-    chrom_end = blocks[-1][1]
+    chrom_end = max(b[1] for b in blocks)
     block_count = len(blocks)
     block_sizes = ','.join(str(e - s) for s, e, _, _, _ in blocks)
     block_starts = ','.join(str(s - chrom_start) for s, _, _, _, _ in blocks)
@@ -1109,24 +1160,24 @@ def _extract_msps(read, bed_out, with_scores: bool,
     for i, (qstart, length) in enumerate(zip(as_starts, al_lengths)):
         qend = qstart + length
 
-        block = _query_span_to_ref_block(query_to_ref, qstart, qend)
-        if block is None:
+        ref_blocks = _query_span_to_ref_blocks(query_to_ref, qstart, qend)
+        if not ref_blocks:
             continue
-        ref_start, ref_end = block
 
         score = 0
         if scores is not None and i < len(scores):
             score = int(scores[i])
 
-        blocks.append((ref_start, ref_end, score))
+        for ref_start, ref_end in ref_blocks:
+            blocks.append((ref_start, ref_end, score))
 
     if not blocks:
         return 0
 
-    blocks.sort(key=lambda x: x[0])
+    blocks.sort(key=lambda x: (x[0], x[1]))
 
     chrom_start = blocks[0][0]
-    chrom_end = blocks[-1][1]
+    chrom_end = max(b[1] for b in blocks)
     block_count = len(blocks)
     block_sizes = ','.join(str(e - s) for s, e, _ in blocks)
     block_starts = ','.join(str(s - chrom_start) for s, _, _ in blocks)
@@ -1586,14 +1637,12 @@ def _extract_both_strand(read, bed_out, query_to_ref=None,
 
     blocks = []
     for query_start, query_end in _interval_intersection(plus, minus):
-        block = _query_span_to_ref_block(query_to_ref, query_start, query_end)
-        if block is None:
-            continue
-        blocks.append(block)
+        blocks.extend(_query_span_to_ref_blocks(query_to_ref, query_start, query_end))
     if not blocks:
         return 0
     blocks.sort()
-    chrom_start, chrom_end = blocks[0][0], blocks[-1][1]
+    chrom_start = blocks[0][0]
+    chrom_end = max(b[1] for b in blocks)
     strand = '-' if is_reverse else '+'
     extra = list(_haplotype_columns(read, haplotype_fields))
     extra.append(_duplicate_bed_value(read))
